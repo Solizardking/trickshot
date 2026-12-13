@@ -1,8 +1,6 @@
-import {
-  addressTransactions,
-  listSignatures,
-  transactionsBySignature,
-} from "./addressHistory";
+import { config } from "./config";
+import { pool, take } from "./limit";
+import { charge } from "./meter";
 import { countSwaps, expectedSwaps, type Density } from "./density";
 import { accountKeys, tradeFilter, type TokenBalanceRow, type Venue } from "./pool";
 import { QUOTE_MINTS, WSOL_MINT } from "./mints";
@@ -65,7 +63,7 @@ const PER_SUB = 2;
  * k=2 row: it recovered 2% of the range on a busy bar and drew the rest as a
  * flat body. Eight sub-windows at two transactions each lands on the knee.
  */
-const SUBS = Number(process.env.HISTORY_SUBS ?? 8);
+export const SUBS = Number(process.env.HISTORY_SUBS ?? 8);
 /**
  * Requests in flight, across every bar at once.
  *
@@ -82,7 +80,7 @@ const CONCURRENCY = Number(process.env.HISTORY_CONCURRENCY ?? 64);
  * endpoint averages ~20KB, so three thousand of them is already 60MB to
  * transfer and parse inside one request. Past that the window is sampled.
  */
-const EXACT_MAX = Number(process.env.HISTORY_EXACT_MAX ?? 1_200);
+export const EXACT_MAX = Number(process.env.HISTORY_EXACT_MAX ?? 1_200);
 /**
  * Swaps a single BAR may hold and still be read whole.
  *
@@ -91,7 +89,26 @@ const EXACT_MAX = Number(process.env.HISTORY_EXACT_MAX ?? 1_200);
  * high, low and volume rather than an estimated one. Held below the page limit
  * so that a bucket the density map underestimated still fits.
  */
-const EXACT_BUCKET = Number(process.env.HISTORY_EXACT_BUCKET ?? 40);
+export const EXACT_BUCKET = Number(process.env.HISTORY_EXACT_BUCKET ?? 40);
+
+/**
+ * Raw token units a leg must move before its ratio is called a price.
+ *
+ * Balances are integers, so a swap of three raw units against a real quote leg
+ * does not price at three units — it prices at whatever the rounding left, and
+ * the ratio is noise multiplied by the other leg. MEASURED on ANSEM
+ * (`9cRCn9rG…`), the single worst bar in its cached series came from one such
+ * transaction: 3 raw base units against 0.0049 SOL, which is 718,034x the
+ * median price in its own bucket and drew a $185 trillion market cap on a
+ * token whose all-time high was $400M.
+ *
+ * A hundred units caps the error one unit of rounding can cause at 1%. Chosen
+ * over a thousand because MEASURED across four contaminated windows the two
+ * are indistinguishable — same surviving high, same surviving low — and a
+ * hundred is the safer of the two on a token with few decimals, where a
+ * thousand raw units could be a real trade rather than dust.
+ */
+const DUST_UNITS = Number(process.env.HISTORY_DUST_UNITS ?? 100);
 
 export interface Swap {
   ts: number;
@@ -127,6 +144,29 @@ export interface RawTx {
   };
 }
 
+/**
+ * An error that means the window has not happened YET, rather than one that
+ * means the read failed.
+ *
+ * The newest bar of a live token is still open, and `sampleJobs` spreads its
+ * sub-windows across the whole bar — so the later ones ask for a stretch that
+ * runs past the last block. The archive answers a start time beyond its newest
+ * block with `-32603 Block time >= N not found` instead of an empty page.
+ *
+ * Read as a failure that is a hole, and a hole is never cached: MEASURED on
+ * ApZuxdpz, the still-open bar was marked `suspect` on EVERY build, so every
+ * stored series sat exactly one bar behind the present for ever — a chart
+ * reindexed at 04:25 whose newest bar was 03:00 — and each rebuild spent a
+ * second sweep of nine requests rediscovering that the future is still empty.
+ *
+ * There genuinely are no transactions at or after that time. That is an empty
+ * window, and an empty window is a flat bar that is safe to keep.
+ */
+function notYet(error: unknown): boolean {
+  const message = (error as { message?: string } | null)?.message ?? "";
+  return /block time .* not found/i.test(message);
+}
+
 async function read(
   pool: string,
   mint: string,
@@ -139,18 +179,45 @@ async function read(
   },
 ): Promise<{ data: RawTx[]; paginationToken?: string; ok: boolean }> {
   try {
-    const result = await addressTransactions({
-      address: pool,
-      transactionDetails: "full",
-      sortOrder: opts.order ?? "asc",
-      limit: opts.limit,
-      filters: { ...tradeFilter(mint), blockTime: { gte: opts.from, lt: opts.to } },
-      paginationToken: opts.paginationToken,
+    await take();
+    const res = await fetch(config.rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(25_000),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "candles",
+        method: "getTransactionsForAddress",
+        params: [
+          pool,
+          {
+            transactionDetails: "full",
+            sortOrder: opts.order ?? "asc",
+            limit: opts.limit,
+            maxSupportedTransactionVersion: 0,
+            filters: { ...tradeFilter(mint), blockTime: { gte: opts.from, lt: opts.to } },
+            ...(opts.paginationToken ? { paginationToken: opts.paginationToken } : {}),
+          },
+        ],
+      }),
     });
-    if (!result) return { data: [], ok: false };
+    if (!res.ok) return { data: [], ok: false };
+    const body = (await res.json()) as {
+      result?: { data?: RawTx[]; paginationToken?: string };
+      error?: unknown;
+    };
+    /**
+     * An empty answer and a failed one are NOT the same thing, and conflating
+     * them is how a chart grows flat bars. A window that genuinely had no
+     * trades is a flat bar; a window whose request failed is a hole, and the
+     * difference has to survive up to the caller so it can retry and refuse to
+     * cache what it could not read.
+     */
+    if (body.error) return { data: [], ok: notYet(body.error) };
+    charge({ kind: "archive", returned: body.result?.data?.length ?? 0 });
     return {
-      data: (result.data ?? []) as RawTx[],
-      paginationToken: result.paginationToken,
+      data: body.result?.data ?? [],
+      paginationToken: body.result?.paginationToken,
       ok: true,
     };
   } catch {
@@ -179,18 +246,23 @@ export function priceSwap(
 
   let base = 0;
   let quote = 0;
+  let baseRaw = 0;
+  let quoteRaw = 0;
 
   for (const after of post) {
     const address = keys[after.accountIndex];
     if (address !== venue.baseVault && address !== venue.quoteVault) continue;
     const before = pre.find((p) => p.accountIndex === after.accountIndex);
     const decimals = after.uiTokenAmount.decimals;
-    const delta =
-      (Number(after.uiTokenAmount.amount) -
-        Number(before?.uiTokenAmount.amount ?? 0)) /
-      10 ** decimals;
-    if (address === venue.baseVault) base = delta;
-    else quote = delta;
+    const rawDelta =
+      Number(after.uiTokenAmount.amount) - Number(before?.uiTokenAmount.amount ?? 0);
+    if (address === venue.baseVault) {
+      baseRaw = rawDelta;
+      base = rawDelta / 10 ** decimals;
+    } else {
+      quoteRaw = rawDelta;
+      quote = rawDelta / 10 ** decimals;
+    }
   }
 
   // A bonding curve keeps its SOL as lamports on the pool account itself, so
@@ -198,10 +270,9 @@ export function priceSwap(
   if (quote === 0 && venue.nativeQuote) {
     const index = keys.indexOf(venue.pool);
     if (index >= 0) {
-      quote =
-        ((raw.meta?.postBalances?.[index] ?? 0) -
-          (raw.meta?.preBalances?.[index] ?? 0)) /
-        1e9;
+      quoteRaw =
+        (raw.meta?.postBalances?.[index] ?? 0) - (raw.meta?.preBalances?.[index] ?? 0);
+      quote = quoteRaw / 1e9;
     }
   }
 
@@ -209,6 +280,8 @@ export function priceSwap(
   // The two legs must move in opposite directions. Same sign is a deposit or a
   // withdrawal of liquidity, which has no execution price.
   if (Math.sign(base) === Math.sign(quote)) return null;
+  // Both legs must be big enough for their ratio to mean anything. See DUST_UNITS.
+  if (Math.abs(baseRaw) < DUST_UNITS || Math.abs(quoteRaw) < DUST_UNITS) return null;
 
   const quoteMint = venue.quoteMint ?? WSOL_MINT;
   const quoteUsd =
@@ -272,8 +345,100 @@ function traderOf(
   return moved.length === 1 ? (moved[0] as string) : null;
 }
 
+/**
+ * How far from its own bucket's median a price may sit and still be a trade.
+ *
+ * The dust guard catches a swap too SMALL to price. This catches the other
+ * source of outliers, which is a transaction that is not a trade at all.
+ * `priceSwap` reads the pool's two vaults moving in opposite directions, and
+ * one thing besides a swap does that: liquidity being moved rather than added
+ * or withdrawn. A Meteora DLMM limit order cancelled and replaced, or
+ * `RemoveLiquidityByRange` followed by a deposit, nets to base in one vault
+ * and quote out of the other — through the same-sign guard above, and priced
+ * as if someone had traded at whatever ratio the two positions happened to
+ * differ by.
+ *
+ * There is no way to tell those apart from balances alone, and this file
+ * deliberately does not decode instructions, so the bucket's own population
+ * decides instead. That works because real trades sit on top of each other —
+ * MEASURED on ANSEM over six contaminated windows, with transaction logs read
+ * only to label each one, 99.9% of 16,186 real trades priced within 8% of
+ * their own bucket's median. That is what a market IS. The 135 liquidity ops
+ * in the same windows ranged from 0.012x to 23x.
+ *
+ * So this is not a smoothing parameter, and the factor is not a compromise
+ * between keeping trades and dropping spikes — at every factor from 1.5 to 4,
+ * ZERO of those 6,127 real trades are dropped. All it decides is how much of a
+ * non-trade survives:
+ *
+ *      factor      real trades dropped     liquidity ops kept    worst bar
+ *        1.5             0 of 6,127             31 of 135          1.46x
+ *        2               0                      41                 1.98x
+ *        3               0                      56                 2.84x
+ *        4               0                      78                 3.95x
+ *
+ * Two, because the ceiling that matters is the one it leaves behind: the worst
+ * of these bars drew $23,008M, and a factor of two rebuilds it at $410M
+ * against a real all-time high near $400M, where three leaves it at $590M.
+ *
+ * Not tighter than two, because the headroom is what protects a token this
+ * sample does not contain. Checked against the case that would suffer first —
+ * a launch, where price really does run: over the first two hours of this
+ * token, bar by bar, the widest true spread INSIDE any one bar was 1.32x. Two
+ * clears that by half again; 1.5 would not.
+ */
+const OUTLIER_FACTOR = Number(process.env.HISTORY_OUTLIER_FACTOR ?? 2);
+/**
+ * Trades a bucket needs before its median is worth trusting.
+ *
+ * Three, because that is where a median starts to have an opinion: it survives
+ * contamination up to half its samples, so one bad print in three is still
+ * outvoted by the two real ones either side of it. Two cannot be — there is no
+ * middle — so a bucket that thin keeps everything and the bar is left as it was.
+ *
+ * This is deliberately as low as the statistic allows rather than comfortably
+ * above it. A SAMPLED bar reads seventeen transactions and prices whichever of
+ * them were trades, which can be very few: MEASURED, the four-hour bar at
+ * 2026-07-04T00:00 landed just FOUR priced swaps — $317M, $298M, $297M and one
+ * liquidity op at $7,709M. At a minimum of five the rule declined, the outlier
+ * survived as the bar's close, and `toCandles` then carried it forward as the
+ * next bar's open, so one bad print drew two $7.7B bars. At three it is
+ * outvoted and both bars come back right.
+ */
+const OUTLIER_MIN = 3;
+
+/** The swaps in one bucket that its own population agrees are trades. */
+function traded(held: Swap[]): Swap[] {
+  if (held.length < OUTLIER_MIN) return held;
+  const sorted = held.map((s) => s.priceUsd).sort((a, b) => a - b);
+  const mid = sorted[sorted.length >> 1] as number;
+  if (!(mid > 0)) return held;
+  const kept = held.filter(
+    (s) =>
+      s.priceUsd <= mid * OUTLIER_FACTOR && s.priceUsd >= mid / OUTLIER_FACTOR,
+  );
+  // The median itself always survives, so this cannot empty the bar.
+  return kept.length > 0 ? kept : held;
+}
+
 /** Bucket swaps into bars, carrying each open from the last close. */
-function toCandles(swaps: Swap[], from: number, to: number, interval: number): Candle[] {
+function toCandles(
+  swaps: Swap[],
+  from: number,
+  to: number,
+  interval: number,
+  /**
+   * The close of the bar before this window, when there is one.
+   *
+   * Without it a window holding NO swaps emits nothing at all, because a flat
+   * bar needs a price to be flat at. That is right at the very start of a
+   * token and wrong everywhere else — and it is what made a hole in a cached
+   * series permanent: the gap is refetched, the minute really did have no
+   * trades, no bar is produced, so the gap is still a gap the next time. Seeded
+   * with the last known close, a quiet minute becomes the flat bar it was.
+   */
+  seed = 0,
+): Candle[] {
   const buckets = new Map<number, Swap[]>();
   for (const s of swaps) {
     const t = Math.floor(s.ts / interval) * interval;
@@ -283,10 +448,11 @@ function toCandles(swaps: Swap[], from: number, to: number, interval: number): C
   }
 
   const out: Candle[] = [];
-  let last = 0;
+  let last = seed;
   const start = Math.floor(from / interval) * interval;
   for (let t = start; t < to; t += interval) {
-    const held = buckets.get(t);
+    const bucket = buckets.get(t);
+    const held = bucket ? traded(bucket) : bucket;
     if (!held || held.length === 0) {
       // A period with nothing in it is a flat bar at the last price, which is
       // what happened and what every chart draws. Before the first trade there
@@ -318,22 +484,6 @@ function toCandles(swaps: Swap[], from: number, to: number, interval: number): C
     });
     last = close;
   }
-  return out;
-}
-
-async function pool<T>(jobs: (() => Promise<T>)[], limit: number): Promise<T[]> {
-  const out: T[] = new Array(jobs.length);
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, jobs.length) }, async () => {
-    for (;;) {
-      const i = next;
-      next += 1;
-      const job = jobs[i];
-      if (!job) return;
-      out[i] = await job();
-    }
-  });
-  await Promise.all(workers);
   return out;
 }
 
@@ -517,6 +667,8 @@ export async function buildCandles(
   interval: number,
   sol: SolPriceHistory,
   density: Density,
+  /** Close of the bar before this window. See `toCandles`. */
+  seed = 0,
 ): Promise<CandleWindow> {
   const estimated = expectedSwaps(density, from, to);
 
@@ -552,7 +704,7 @@ export async function buildCandles(
       if (DEBUG) console.log(`[candles] exact read ${read.swaps.length} swaps in ${Date.now() - t1}ms`);
       if (read.complete && read.swaps.length > 0) {
         return {
-          candles: toCandles(read.swaps, from, to, interval),
+          candles: toCandles(read.swaps, from, to, interval, seed),
           exact: true,
           swaps: read.swaps,
           read: read.swaps.length,
@@ -560,44 +712,6 @@ export async function buildCandles(
           suspect: [],
         };
       }
-    }
-  }
-
-  /**
-   * Tracker (and standard RPC) cannot return a window of full txs in one
-   * call. Sampling every bar with getTransaction 429s the key. Spread a
-   * fixed budget of fetches across the signature log instead.
-   */
-  const SAMPLE = Number(process.env.HISTORY_SAMPLE_TXS ?? 200);
-  const sigs = await listSignatures(venue.pool, {
-    ...tradeFilter(mint),
-    blockTime: { gte: from, lt: to },
-  });
-  if (sigs.length > 0) {
-    const step = Math.max(1, Math.ceil(sigs.length / SAMPLE));
-    const picked = sigs.filter((_, i) => i % step === 0).slice(0, SAMPLE);
-    const tSample = Date.now();
-    const txs = await transactionsBySignature(picked.map((s) => s.signature));
-    const sampled: Swap[] = [];
-    for (const raw of txs) {
-      const swap = priceSwap(raw as RawTx, venue, mint, sol);
-      if (swap) sampled.push(swap);
-    }
-    sampled.sort((a, b) => a.ts - b.ts);
-    if (DEBUG) {
-      console.log(
-        `[candles] sampled ${sampled.length}/${picked.length} txs in ${Date.now() - tSample}ms`,
-      );
-    }
-    if (sampled.length > 0) {
-      return {
-        candles: toCandles(sampled, from, to, interval),
-        exact: false,
-        swaps: sampled,
-        read: sampled.length,
-        estimated: sigs.length,
-        suspect: [],
-      };
     }
   }
 
@@ -664,12 +778,36 @@ export async function buildCandles(
 
   await sweep(buckets);
 
-  /** A bar the density says should be busy, that came back with nothing. */
-  const suspicious = (t: number) =>
-    failed.has(t) ||
-    ((found.get(t) ?? 0) === 0 && expectedSwaps(density, t, t + interval) >= 4);
+  /**
+   * How many empty bars in a row it takes to be worth questioning at all.
+   *
+   * One is not evidence. A token trading a hundred a minute still has minutes
+   * with none, and the density map is probed too coarsely to know which — so
+   * at one-minute bars a single empty bucket is Tuesday, not a failure.
+   */
+  const BARREN_RUN = 3;
 
-  const retry = buckets.filter(suspicious);
+  /** A read that came back with nothing where the density expected trades. */
+  const barren = (t: number) =>
+    (found.get(t) ?? 0) === 0 && expectedSwaps(density, t, t + interval) >= 4;
+
+  /** Consecutive barren buckets, in runs long enough to be worth checking. */
+  const barrenRuns = (): number[][] => {
+    const runs: number[][] = [];
+    for (let i = 0; i < buckets.length; ) {
+      if (!barren(buckets[i] as number)) {
+        i += 1;
+        continue;
+      }
+      let j = i;
+      while (j < buckets.length && barren(buckets[j] as number)) j += 1;
+      if (j - i >= BARREN_RUN) runs.push(buckets.slice(i, j));
+      i = j;
+    }
+    return runs;
+  };
+
+  const retry = [...new Set([...failed, ...barrenRuns().flat()])].sort((a, b) => a - b);
   if (retry.length > 0) {
     failed.clear();
     if (DEBUG) console.log(`[candles] retrying ${retry.length} empty buckets`);
@@ -677,17 +815,40 @@ export async function buildCandles(
   }
 
   /**
-   * Still empty after a retry: reported, not stored. The caller keeps these
-   * out of the cache so the next request tries again rather than serving a
-   * hole for ever.
+   * Ask the chain about the runs that are still empty, rather than guess.
+   *
+   * This used to be decided by the density map alone: empty where it expected
+   * trades meant unresolved, and unresolved bars are deliberately kept out of
+   * the cache so the next request tries again. That is right when the read
+   * failed and wrong when the market was simply quiet — and at one-minute bars
+   * quiet is common. MEASURED across the eight indexed tokens, guessing split
+   * five contiguous days into as many as fifty-one ranges, each break a
+   * stretch that genuinely had no trades and could therefore never be filled
+   * in, however many times it was refetched.
+   *
+   * SIGNATURES settle it for ten credits a run, whatever the run's length:
+   * nothing there means nothing happened, and those bars are flat and true and
+   * safe to keep. Anything there means the reads really did lose data, which
+   * is the case this whole mechanism exists for.
    */
-  const suspect = buckets.filter(suspicious);
+  const unresolved = new Set<number>();
+  await Promise.all(
+    barrenRuns().map(async (run) => {
+      const first = run[0] as number;
+      const last = run[run.length - 1] as number;
+      const counted = await countSwaps(venue.pool, mint, first, last + interval, 1);
+      if (counted.complete && counted.count === 0) return;
+      for (const t of run) unresolved.add(t);
+    }),
+  );
+
+  const suspect = buckets.filter((t) => failed.has(t) || unresolved.has(t));
   if (DEBUG && suspect.length > 0) {
     console.log(`[candles] ${suspect.length} buckets unresolved`);
   }
 
   swaps.sort((a, b) => a.ts - b.ts);
-  const candles = toCandles(swaps, from, to, interval);
+  const candles = toCandles(swaps, from, to, interval, seed);
 
   /**
    * Volume is scaled, and says so.

@@ -2,17 +2,46 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  barAt,
   fetchHistory,
-  fetchRelated,
+  ZOOM_MAX_BARS,
   type RelatedReport,
   type Replay,
+  type ReplayCandle,
   type ReplayPoint,
   type TokenHistory,
 } from "@/lib/replay";
-import { usdCompact } from "@/lib/format";
-import { bestContainer, record, save } from "@/lib/record";
-import { captureTrack, play as playCue, prepare as prepareSound } from "@/lib/sound";
-import { Copy, cx, Label, useAutoPlay, useEffects, useStoredFlag } from "./ui";
+import { capLabel, usdCompact } from "@/lib/format";
+import { save } from "@/lib/record";
+import {
+  play as playCue,
+  prepare as prepareSound,
+  renderCues,
+  type Cued,
+} from "@/lib/sound";
+import {
+  DESIGN_W,
+  encode,
+  FORMATS,
+  FPS,
+  layoutFor,
+  MAX_CLIP_SECONDS,
+  negotiate,
+  OUTRO_SECONDS,
+  SHAPES,
+  type Encoders,
+  type Shape,
+} from "@/lib/clip";
+import { paint, type PaintFlash, type Totals } from "@/lib/frame";
+import {
+  Copy,
+  cx,
+  Label,
+  useAutoPlay,
+  useEffects,
+  useStoredFlag,
+  useStoredValue,
+} from "./ui";
 
 /**
  * One wallet's trades on one token, played back on the real chart.
@@ -55,7 +84,16 @@ const ZOOMS = [1, 2, 4, 8] as const;
  * value for a merged bar is simply the last one inside it.
  */
 function coarsen(d: Replay | null, factor: number): Replay | null {
-  if (!d || factor <= 1 || d.candles.length === 0) return d;
+  /**
+   * Refused outright on a series with a zoomed section in it.
+   *
+   * Merging by `floor(t / (interval * factor))` groups bars by wall-clock
+   * time, so every minute bar of the fine stretch would collapse back into the
+   * two-hour bucket it sits inside — silently undoing the section the moment
+   * anyone touched the bar-width control. The control is disabled while a
+   * section is shown; this is the guard behind it.
+   */
+  if (!d || factor <= 1 || d.candles.length === 0 || d.zoom) return d;
   const interval = d.interval * factor;
 
   const candles: Replay["candles"] = [];
@@ -81,32 +119,22 @@ function coarsen(d: Replay | null, factor: number): Replay | null {
 
   return { ...d, interval, candles, points };
 }
+/** Where the scrubber is, in seconds — what the "here" buttons snap an edge to. */
+function barTime(d: Replay | null, bar: number): number {
+  return d?.candles[Math.min(Math.max(bar, 0), d.candles.length - 1)]?.t ?? 0;
+}
+
+/** A moment, short and in UTC — the chart's own timebase. */
+function stamp(sec: number): string {
+  return new Date(sec * 1_000).toISOString().slice(5, 16).replace("T", " ") + "Z";
+}
+
 /** Bar width for a label: 15s, 5m, 2h. */
 function barLabel(sec: number): string {
   if (sec >= 3_600) return `${(sec / 3_600).toFixed(sec % 3_600 ? 1 : 0)}h`;
   if (sec >= 60) return `${Math.round(sec / 60)}m`;
   return `${Math.round(sec)}s`;
 }
-/**
- * Draw an image across the whole canvas, cropped the way CSS `cover` would.
- *
- * The recording is whatever size the chart happens to be and the picture is
- * whatever was uploaded, so neither fits the other: scale by whichever axis
- * needs more, centre the overflow, and the frame is always filled without
- * stretching anything.
- */
-function drawCover(
-  ctx: CanvasRenderingContext2D,
-  image: HTMLImageElement,
-  width: number,
-  height: number,
-) {
-  const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
-  const w = image.naturalWidth * scale;
-  const h = image.naturalHeight * scale;
-  ctx.drawImage(image, (width - w) / 2, (height - h) / 2, w, h);
-}
-
 /** Pixels per bar. Fixed, so the replay scrolls instead of squeezing. */
 const BAR_SPACING = 9;
 /**
@@ -140,13 +168,285 @@ interface Flash {
   phase: "enter" | "shown" | "out";
   /** When it appeared, so it can retire itself. */
   bornAt: number;
-  /** When it started leaving. The recorder fades from here. */
+  /** When it started leaving, so the fade can run from there. */
   outAt?: number;
 }
 
 let flashId = 0;
 /** How long a label holds before it leaves of its own accord. */
 const FLASH_MS = 1_400;
+
+/**
+ * The wash a fill throws, and where it is anchored.
+ *
+ * Both signs used to be `ellipse at center`, so a bar holding a buy AND a sell
+ * composited one over the other at the same point. MEASURED: sell alone is
+ * #3b1b1c at 54% saturation and buy alone #133329 at 63%, but green over red
+ * is #3a4035 at 17% — a neutral grey that reads as a white flash rather than
+ * as two fills. Anchoring each to its own edge when both are present keeps
+ * them apart, and the common single-sign bar is centred exactly as before.
+ *
+ * Spelled out as four whole class names because Tailwind scans for literals;
+ * building the string from an `at ${side}` fragment compiles and then renders
+ * nothing, because the class it names was never generated.
+ */
+const WASH = {
+  buy: {
+    center:
+      "bg-[radial-gradient(ellipse_at_center,rgba(20,241,149,0.20),transparent_70%)]",
+    split:
+      "bg-[radial-gradient(ellipse_at_right,rgba(20,241,149,0.20),transparent_70%)]",
+  },
+  sell: {
+    center:
+      "bg-[radial-gradient(ellipse_at_center,rgba(255,71,87,0.20),transparent_70%)]",
+    split:
+      "bg-[radial-gradient(ellipse_at_left,rgba(255,71,87,0.20),transparent_70%)]",
+  },
+} as const;
+
+/** Once per this much gained, the fanfare sounds. */
+const FANFARE_AT = 20_000;
+
+/** The handle onto the mounted chart. Held in a ref; see `api`. */
+interface ChartApi {
+  chart: {
+    remove(): void;
+    resize(width: number, height: number): void;
+    applyOptions(options: Record<string, unknown>): void;
+    timeScale(): { scrollToRealTime(): void };
+    /** A composed copy of the chart exactly as drawn — axes and all. */
+    takeScreenshot(): HTMLCanvasElement;
+  };
+  series: { setData(rows: unknown[]): void; update(row: unknown): void };
+  markers: { setMarkers(m: unknown[]): void } | null;
+  lwc: typeof import("lightweight-charts");
+  /** Index already painted into THIS series, so a step can append instead of
+   *  rebuilding. Lives on the handle because it is only meaningful for the
+   *  chart currently mounted — a mode switch builds a fresh, empty one. */
+  painted: number;
+}
+
+type Mark = { time: number };
+
+/** One label's worth of fills. */
+export interface Fill {
+  isBuy: boolean;
+  usd: number;
+  who?: string;
+}
+
+/**
+ * One bar's fills, summed the way a single label represents them.
+ *
+ * The unit here is the LABEL, not the trade: a router can put a dozen fills in
+ * one bar, and twelve numbers climbing the screen together says less than two
+ * do. Both the live view and the exporter read this, so neither can disagree
+ * with the other about what happened in a bar — re-deriving that on one side
+ * is exactly how an earlier exporter drifted away from the screen.
+ */
+function fillsInBar(data: Replay, bar: number, perWallet: boolean): Fill[] {
+  const candle = data.candles[bar];
+  if (!candle) return [];
+  const grouped = new Map<string, Fill>();
+  for (const t of data.trades) {
+    if (t.kind === "transfer" || !(t.usd > 0)) continue;
+    if (barAt(data.candles, t.ts) !== bar) continue;
+    const who = perWallet ? (t.wallet ?? undefined) : undefined;
+    const key = `${t.isBuy}:${who ?? ""}`;
+    const held = grouped.get(key) ?? { isBuy: t.isBuy, usd: 0, who };
+    held.usd += t.usd;
+    grouped.set(key, held);
+  }
+  return [...grouped.values()];
+}
+
+/** Whether a bar sold anything, which is what the till rings for. */
+function soldInBar(data: Replay, bar: number): boolean {
+  const candle = data.candles[bar];
+  if (!candle) return false;
+  return data.trades.some(
+    (t) =>
+      t.kind !== "transfer" &&
+      !t.isBuy &&
+      t.usd > 0 &&
+      barAt(data.candles, t.ts) === bar,
+  );
+}
+
+/**
+ * Every cue a clip will play, and when.
+ *
+ * The bar-zero case is the subtle one: the live view ARMS the fanfare at the
+ * opening bar without sounding it, so a wallet that is already up $80K when
+ * the replay starts does not open with four blasts. Seeding `tier` from the
+ * first point does the same thing here.
+ */
+function cueSchedule(data: Replay, stepMs: number): Cued[] {
+  const cues: Cued[] = [];
+  let tier = Math.max(Math.floor((data.points[0]?.total ?? 0) / FANFARE_AT), 0);
+  for (let bar = 0; bar < data.candles.length; bar += 1) {
+    const t = (bar * stepMs) / 1_000;
+    if (soldInBar(data, bar)) cues.push({ t, cue: "kaching" });
+    if (bar === 0) continue;
+    const reached = Math.floor((data.points[bar]?.total ?? 0) / FANFARE_AT);
+    if (reached > tier) {
+      tier = reached;
+      cues.push({ t, cue: "bandos" });
+    }
+  }
+  return cues;
+}
+
+function finishedRow(c: ReplayCandle, mode: Mode): unknown {
+  return mode === "candles"
+    ? { time: c.t, open: c.o, high: c.h, low: c.l, close: c.c }
+    : { time: c.t, value: c.c };
+}
+
+/**
+ * The bar being replayed, part-formed.
+ *
+ * Its close walks from the open toward the real close across the step, with
+ * the high and low revealed as it goes, exactly as a live candle behaves while
+ * trades land in it. Appending finished bars on a timer made the chart tick
+ * like a slideshow, which is the thing that read as unnatural.
+ */
+function formingRow(data: Replay, bar: number, p: number, mode: Mode): unknown {
+  const b = data.candles[bar];
+  const from = data.candles[bar - 1]?.c ?? b.o;
+  // Ease slightly: a linear walk looks mechanical at low speeds.
+  const eased = p * p * (3 - 2 * p);
+  const close =
+    mode === "candles" ? b.o + (b.c - b.o) * eased : from + (b.c - from) * eased;
+  return mode === "candles"
+    ? {
+        time: b.t,
+        open: b.o,
+        high: Math.max(b.o, close, b.o + (b.h - b.o) * eased),
+        low: Math.min(b.o, close, b.o + (b.l - b.o) * eased),
+        close,
+      }
+    : { time: b.t, value: close };
+}
+
+/**
+ * Put the chart exactly where a moment in the replay says it should be.
+ *
+ * The one place the series is written, called both by the live frame loop and
+ * by the exporter — so an export cannot drift from the screen, because it is
+ * not copying the screen, it is the same instruction.
+ *
+ * Everything structural sits behind `painted !== bar`. The exporter calls this
+ * thirty times a second with the same bar, and the guard it replaced (`painted
+ * !== bar - 1`, written for an effect that ran once per bar) would have
+ * rebuilt the entire history on every one of those frames.
+ */
+function seek(
+  a: ChartApi,
+  data: Replay,
+  marks: Mark[],
+  mode: Mode,
+  bar: number,
+  p: number,
+): void {
+  const candle = data.candles[bar];
+  if (!candle) return;
+
+  if (a.painted !== bar) {
+    // `bar > 0` guards the opening frame: `painted` starts at -1, so without
+    // it the append branch would take -1 === -1 and read candles[-1].
+    if (bar > 0 && a.painted === bar - 1) {
+      // The bar that was forming is finished history now; snap it to its close.
+      a.series.update(finishedRow(data.candles[bar - 1], mode));
+    } else {
+      a.series.setData(data.candles.slice(0, bar).map((c) => finishedRow(c, mode)));
+      a.chart.timeScale().scrollToRealTime();
+    }
+
+    const visible = marks.filter((m) => m.time <= candle.t);
+    if (a.markers) a.markers.setMarkers(visible);
+    else if (visible.length > 0) {
+      a.markers = a.lwc.createSeriesMarkers(
+        a.series as never,
+        visible as never,
+      ) as unknown as { setMarkers(m: unknown[]): void };
+    }
+
+    a.painted = bar;
+  }
+
+  a.series.update(formingRow(data, bar, p, mode));
+}
+
+/** Matches the CSS: 240ms in, hold, 240ms out. */
+const FADE_MS = 240;
+
+/**
+ * The colour wash, on the 900ms curve the `replay-wash` keyframe describes —
+ * up by 22%, down to nothing by the end. It rode the label's 240ms fade for a
+ * while, which made an exported wash a third the length of the screen's.
+ */
+function washAt(age: number): number {
+  if (age < 0 || age > 900) return 0;
+  return age < 198 ? age / 198 : 1 - (age - 198) / 702;
+}
+
+/**
+ * The labels floating over the chart at one moment of a clip.
+ *
+ * Time here is clip time, not the wall clock, which is the whole reason the
+ * exporter cannot reuse the live view's state. The displacement rule is the
+ * part that matters: a new fill pushes the previous one OUT rather than
+ * stacking on it, so only the most recent filled bar is ever fully on screen.
+ * Deriving this as "any fill within FLASH_MS" instead would pile eighteen bars
+ * of labels on top of each other at 8x, where the screen shows one.
+ */
+function flashesAtClip(
+  filled: { bar: number; at: number; fills: Fill[] }[],
+  cursor: number,
+  clipMs: number,
+  caps: number[],
+): PaintFlash[] {
+  const out: PaintFlash[] = [];
+  const live = filled[cursor];
+  if (!live) return out;
+
+  const push = (
+    group: { bar: number; at: number; fills: Fill[] },
+    leftAt: number | null,
+  ) => {
+    group.fills.forEach((f, slot) => {
+      const age = clipMs - group.at;
+      const alpha =
+        leftAt === null
+          ? Math.min(1, age / FADE_MS)
+          : Math.max(0, 1 - (clipMs - leftAt) / FADE_MS);
+      if (alpha <= 0) return;
+      out.push({
+        isBuy: f.isBuy,
+        usd: f.usd,
+        cap: caps[group.bar] ?? 0,
+        slot,
+        who: f.who,
+        alpha,
+        // The DOM renders a wash only for flashes that are not on their way
+        // out, so an outgoing one glows nowhere.
+        wash: leftAt === null ? washAt(age) : 0,
+        out: leftAt !== null,
+      });
+    });
+  };
+
+  // Its time ran out with no later fill to displace it.
+  const expired = clipMs - live.at > FLASH_MS;
+  push(live, expired ? live.at + FLASH_MS : null);
+
+  const before = filled[cursor - 1];
+  if (before) push(before, live.at);
+
+  return out;
+}
 
 /**
  * Redenominate the candles from price to market cap.
@@ -176,15 +476,6 @@ function toMarketCap(d: Replay): Replay {
   };
 }
 
-/** Market cap for an axis label: $1.2M, $940K, $8.4K. */
-function capLabel(v: number): string {
-  if (!Number.isFinite(v) || v <= 0) return "$0";
-  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
-  if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
-  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
-  return `$${v.toFixed(0)}`;
-}
-
 /**
  * Market cap when we have supply, price when we do not.
  *
@@ -200,7 +491,6 @@ export function WalletReplay({
   wallet,
   label,
   preloaded,
-  canCompute = false,
   onClose,
 }: {
   mint: string;
@@ -214,12 +504,22 @@ export function WalletReplay({
    * reconstruction a second time.
    */
   preloaded?: TokenHistory;
-  /** Linked wallets are worked out where writes are possible; read anywhere. */
-  canCompute?: boolean;
   onClose: () => void;
 }) {
   const [raw, setRaw] = useState<Replay | null>(null);
   const [zoom, setZoom] = useState<number>(1);
+  /**
+   * The stretch drawn at the finer bar width, and the one the control is
+   * currently pointing at.
+   *
+   * The control appears only when the server offers `zoomable`, which means a
+   * finer series is stored for this mint. `applied` is what the last fetch
+   * asked for; `picked` is what the sliders
+   * say and costs nothing until Apply is pressed, because moving them would
+   * otherwise refetch on every pixel of drag.
+   */
+  const [applied, setApplied] = useState<{ from: number; to: number } | null>(null);
+  const [picked, setPicked] = useState<{ from: number; to: number } | null>(null);
   /**
    * What the chart actually draws. `raw` is what the server sent; every bar
    * width offered is derived from it without another request.
@@ -264,57 +564,39 @@ export function WalletReplay({
   /** Null when not recording; otherwise 0..1. */
   const [clipping, setClipping] = useState<number | null>(null);
   const abortClip = useRef(false);
+  const [shape, setShape] = useStoredValue<Shape>(
+    "trickshot:shape",
+    "landscape",
+    SHAPES,
+  );
+  /** Set to the projected length when a clip would run past the ceiling. */
+  const [tooLong, setTooLong] = useState<number | null>(null);
+  /** Shows the frames as they are encoded, where the chart usually sits. */
+  const previewRef = useRef<HTMLCanvasElement>(null);
+  /** The token's symbol, shown in the header and drawn on exported frames. */
+  const [ticker, setTicker] = useState("");
+  /** Why the chart is empty, when the reason is the site rather than the wallet. */
+  const [failure, setFailure] = useState<{ message: string; queued: boolean } | null>(
+    null,
+  );
   /**
-   * An uploaded picture to sit behind the chart in the exported clip.
-   *
-   * Held as a decoded image for the recorder and an object URL for the live
-   * preview behind it. Session-only on purpose — pictures are far larger than
-   * localStorage allows, and picking one again costs nothing.
+   * What this browser can encode. Asked once, and asked ASYNCHRONOUSLY —
+   * WebCodecs answers with a promise, so unlike the check this replaced there
+   * is a moment where the answer is not known yet and the button has to say so
+   * rather than claim the browser cannot do it.
    */
-  const [bg, setBg] = useState<{
-    image: HTMLImageElement;
-    url: string;
-    name: string;
-  } | null>(null);
-
-  const clearBg = useCallback(() => {
-    setBg((held) => {
-      if (held) URL.revokeObjectURL(held.url);
-      return null;
+  const [encoders, setEncoders] = useState<Encoders | null | "probing">(
+    "probing",
+  );
+  useEffect(() => {
+    let dead = false;
+    void negotiate().then((e) => {
+      if (!dead) setEncoders(e);
     });
-  }, []);
-
-  // The URL belongs to this replay; drop it when the modal goes away.
-  useEffect(() => () => clearBg(), [clearBg]);
-
-  const pickBg = useCallback((file?: File) => {
-    if (!file?.type.startsWith("image/")) return;
-    const url = URL.createObjectURL(file);
-    const image = new Image();
-    image.onload = () => {
-      setBg((held) => {
-        if (held) URL.revokeObjectURL(held.url);
-        return { image, url, name: file.name };
-      });
+    return () => {
+      dead = true;
     };
-    image.onerror = () => {
-      // A format the browser cannot decode (HEIC outside Safari, say) is
-      // simply refused rather than recorded as a blank ground.
-      URL.revokeObjectURL(url);
-    };
-    image.src = url;
   }, []);
-
-  /**
-   * The playhead, readable from outside React's render cycle.
-   *
-   * The recorder runs in an async loop that closes over its starting state;
-   * without this it would watch an `at` frozen at zero and never finish.
-   */
-  const atRef = useRef(0);
-  const doneRef = useRef(false);
-  /** What is floating over the chart right now, for the recorder to redraw. */
-  const flashesRef = useRef<Flash[]>([]);
   /**
    * Fills currently animating over the chart.
    *
@@ -328,9 +610,17 @@ export function WalletReplay({
    * it reads other wallets' histories, and a replay should not wait for that.
    */
   const [related, setRelated] = useState<RelatedReport | null>(null);
-  const [findingRelated, setFindingRelated] = useState(false);
   /** Null until asked; false when this wallet has no graph to show. */
-  const [hasGraph, setHasGraph] = useState<boolean | null>(null);
+  /**
+   * Never set any more — the control that fetched a graph has been removed.
+   *
+   * Kept as state rather than deleted with the panel below it, because that
+   * panel is also where a linked wallet is TICKED into the replay, and the
+   * cluster machinery (`folded`, `alongside`) hangs off it. Removing the
+   * display would quietly remove folding too, which is a bigger decision than
+   * taking a button off the controls row.
+   */
+  const [hasGraph] = useState<boolean | null>(null);
   const [folded, setFolded] = useState<Set<string>>(new Set());
   /** Which wallet the loaded data belongs to, so a cluster change is not
    *  mistaken for a wallet change. */
@@ -338,6 +628,26 @@ export function WalletReplay({
   /** Whether the loaded candles are market caps. Drives the axis format, so
    *  the chart is rebuilt once when it flips on load. */
   const asCap = (data?.supply ?? 0) > 0;
+
+  /**
+   * Where the section sliders currently sit, defaulting to the whole offered
+   * stretch until someone moves them, and clamped to it afterwards — the
+   * offered stretch changes when the wallet does, and a leftover pick from the
+   * previous wallet would sit outside it.
+   */
+  const zoomable = raw?.zoomable;
+  const span = useMemo(() => {
+    if (!zoomable) return null;
+    const from = Math.min(Math.max(picked?.from ?? zoomable.from, zoomable.from), zoomable.to);
+    const to = Math.max(Math.min(picked?.to ?? zoomable.to, zoomable.to), from);
+    // The selectable bounds travel with the selection, so the control reads
+    // them off one object that is known to exist rather than re-narrowing
+    // `raw?.zoomable` at every use inside the markup.
+    return { from, to, min: zoomable.from, max: zoomable.to, fine: zoomable.interval };
+  }, [zoomable, picked]);
+  const tooManyBars = Boolean(
+    span && (span.to - span.from) / span.fine > ZOOM_MAX_BARS,
+  );
 
   /** Sorted so the same selection in a different order is the same request. */
   const foldedKey = [...folded].sort().join(",");
@@ -347,21 +657,7 @@ export function WalletReplay({
   );
 
   const holder = useRef<HTMLDivElement>(null);
-  const api = useRef<{
-    chart: {
-      remove(): void;
-      timeScale(): { scrollToRealTime(): void };
-      /** A composed copy of the chart exactly as drawn — axes and all. */
-      takeScreenshot(): HTMLCanvasElement;
-    };
-    series: { setData(rows: unknown[]): void; update(row: unknown): void };
-    markers: { setMarkers(m: unknown[]): void } | null;
-    lwc: typeof import("lightweight-charts");
-    /** Index already painted into THIS series, so a step can append instead of
-     *  rebuilding. Lives on the handle because it is only meaningful for the
-     *  chart currently mounted — a mode switch builds a fresh, empty one. */
-    painted: number;
-  } | null>(null);
+  const api = useRef<ChartApi | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -386,20 +682,44 @@ export function WalletReplay({
       candles: h?.candles ?? [],
       trades: h?.trades ?? [],
       points: h?.points ?? [],
+      zoom: h?.zoom,
+      zoomable: h?.zoomable,
     });
     /**
      * A cluster reload is a real request, so it waits a moment: ticking three
      * wallets in a row should fetch once, not three times.
      */
-    const load =
-      preloaded && alongside.length === 0
-        ? Promise.resolve(shape(preloaded))
+    const load: Promise<TokenHistory | null> =
+      // The preloaded history is the one the page fetched with no section, so
+      // it cannot answer a request that has one.
+      preloaded && alongside.length === 0 && !applied
+        ? Promise.resolve(preloaded)
         : new Promise<void>((r) => {
             timer = setTimeout(r, alongside.length > 0 ? 400 : 0);
-          }).then(() => fetchHistory(mint, wallet, 300, alongside).then(shape));
-    void load.then((d) => {
+          }).then(() =>
+            fetchHistory(mint, wallet, 300, alongside, applied ?? undefined),
+          );
+    void load.then((h) => {
       if (cancelled) return;
-      setRaw(toMarketCap(d));
+      /**
+       * Why it is empty, not just that it is.
+       *
+       * `shape` maps anything it does not understand to no candles, and the
+       * chart reads no candles as "not enough history yet" — which is a
+       * sentence about the WALLET. A refusal, a queued build and a rate limit
+       * are sentences about the SITE, and all three arrived here dressed as
+       * the first. MEASURED: a token being indexed answered 413 twice and the
+       * page said the wallet had barely traded.
+       */
+      setFailure(h?.error ? { message: h.error, queued: Boolean(h.queued) } : null);
+      setRaw(toMarketCap(shape(h)));
+      /**
+       * Which token this is, for the exported frame to say.
+       *
+       * `shape` deliberately keeps only what the chart consumes, so the symbol
+       * would be thrown away here — it is read off the history before that.
+       */
+      setTicker((h?.symbol ?? h?.name ?? "").trim().toUpperCase());
       setAt(0);
       /**
        * A different wallet's graph is not this wallet's — but a CLUSTER change
@@ -410,6 +730,15 @@ export function WalletReplay({
         subject.current = `${mint}|${wallet}`;
         setRelated(null);
         setFolded(new Set());
+        /**
+         * A different wallet is a different chart over a different span, so a
+         * section picked on the last one means nothing on this one. Both are
+         * already null on the common path, and React bails out of a set to the
+         * value it is holding — so this refetches only when a section really
+         * was applied, which is exactly when it should.
+         */
+        setPicked(null);
+        setApplied(null);
       }
 
       // Always, whatever the toggle says. See `playing`.
@@ -419,7 +748,7 @@ export function WalletReplay({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [mint, wallet, preloaded, alongside]);
+  }, [mint, wallet, preloaded, alongside, applied]);
 
   // Build the chart once per display mode. Switching mode swaps the series
   // type, which means a fresh chart rather than a mutated one.
@@ -433,7 +762,7 @@ export function WalletReplay({
         height: 340,
         layout: {
           background: { color: "transparent" },
-          textColor: "#7A8494",
+          textColor: "#a1a6b3",
           attributionLogo: false,
         },
         grid: {
@@ -471,15 +800,15 @@ export function WalletReplay({
       const series =
         mode === "candles"
           ? chart.addSeries(lwc.CandlestickSeries, {
-              upColor: "#14F195",
-              downColor: "#FF754A",
+              upColor: "#14f195",
+              downColor: "#ff4757",
               borderVisible: false,
-              wickUpColor: "#14F195",
-              wickDownColor: "#FF754A",
+              wickUpColor: "#14f195",
+              wickDownColor: "#ff4757",
               priceFormat: asCap ? capFormat : priceFormat,
             })
           : chart.addSeries(lwc.LineSeries, {
-              color: "#B08DFF",
+              color: "#c9a6ff",
               lineWidth: 2,
               priceFormat: asCap ? capFormat : priceFormat,
             });
@@ -521,7 +850,6 @@ export function WalletReplay({
    */
   const marks = useMemo(() => {
     if (!data) return [];
-    const iv = data.interval;
 
     /**
      * Grouped per wallet as well as per side once a cluster is being replayed:
@@ -530,15 +858,27 @@ export function WalletReplay({
      */
     const grouped = new Map<
       string,
-      { time: number; isBuy: boolean; usd: number; wallet?: string | null }
+      { time: number; bar: number; isBuy: boolean; usd: number; wallet?: string | null }
     >();
     for (const t of data.trades) {
       if (t.kind === "transfer" || !(t.usd > 0)) continue;
-      const time = Math.floor(t.ts / iv) * iv;
+      /**
+       * The bar index is CARRIED, not recovered from the time later on.
+       *
+       * `time / interval` was a bar index only while every bar was the same
+       * width and the series started at a multiple of it. With a finer section
+       * spliced in, neither holds — a marker two thirds of the way along a
+       * 400-bar chart came out at bar 29,790,000, and the collision test that
+       * spaces the labels compared it against nothing.
+       */
+      const i = barAt(data.candles, t.ts);
+      if (i < 0) continue;
+      const time = data.candles[i]?.t ?? t.ts;
       const who = alongside.length > 0 ? (t.wallet ?? "") : "";
-      const key = `${time}:${t.isBuy}:${who}`;
+      const key = `${i}:${t.isBuy}:${who}`;
       const at = grouped.get(key) ?? {
         time,
+        bar: i,
         isBuy: t.isBuy,
         usd: 0,
         wallet: t.wallet,
@@ -548,32 +888,70 @@ export function WalletReplay({
     }
 
     const all = [...grouped.values()];
-    const label = (g: { isBuy: boolean; usd: number; wallet?: string | null }) =>
-      `${g.isBuy ? "BUY" : "SELL"} ${usdCompact(g.usd)}` +
-      (alongside.length > 0 && g.wallet ? ` ${g.wallet.slice(0, 4)}` : "");
+    type Marker = (typeof all)[number];
+    const keyOf = (g: Marker) => `${g.time}:${g.isBuy}:${g.wallet ?? ""}`;
+    const tag = (g: Marker) =>
+      alongside.length > 0 && g.wallet ? ` ${g.wallet.slice(0, 4)}` : "";
+
+    /**
+     * Two ways to write the same marker, and the shorter one is not a
+     * degradation — the side is already in the colour and in which way the
+     * marker hangs off the bar, so "SELL" is the one part of the label that
+     * repeats what the reader can see.
+     */
+    const full = (g: Marker) =>
+      `${g.isBuy ? "BUY" : "SELL"} ${usdCompact(g.usd)}${tag(g)}`;
+    const compact = (g: Marker) => `${usdCompact(g.usd)}${tag(g)}`;
 
     /** Rough width of a marker label. The font is ~11px; this is close enough
      *  to keep neighbours apart without measuring text on a canvas. */
     const widthOf = (text: string) => text.length * 6.2 + 10;
 
-    // Buys sit below the bar and sells above it, so the two sides are laid out
-    // independently and only collide with their own kind.
-    const placed: Record<"buy" | "sell", { bar: number; half: number }[]> = {
-      buy: [],
-      sell: [],
+    /** Which of one side's markers can carry `write` without overlapping. */
+    const place = (side: Marker[], write: (g: Marker) => string) => {
+      const kept = new Set<string>();
+      const placed: { bar: number; half: number }[] = [];
+      for (const g of side) {
+        const half = widthOf(write(g)) / 2;
+        const clear = placed.every(
+          (other) => Math.abs(other.bar - g.bar) * BAR_SPACING >= other.half + half,
+        );
+        if (!clear) continue;
+        placed.push({ bar: g.bar, half });
+        kept.add(keyOf(g));
+      }
+      return kept;
     };
-    const labelled = new Set<string>();
 
-    for (const g of [...all].sort((a, b) => b.usd - a.usd)) {
-      const side = g.isBuy ? "buy" : "sell";
-      const half = widthOf(label(g)) / 2;
-      const bar = g.time / iv;
-      const clear = placed[side].every(
-        (other) => Math.abs(other.bar - bar) * BAR_SPACING >= other.half + half,
-      );
-      if (!clear) continue;
-      placed[side].push({ bar, half });
-      labelled.add(`${g.time}:${g.isBuy}:${g.wallet ?? ""}`);
+    /**
+     * Full labels where they all fit, short ones where they do not.
+     *
+     * The rule used to be one form and silence for whatever collided with it,
+     * which is the right call against a $20 fill crowding a $40,000 one and
+     * the wrong one against two big sells minutes apart — and zooming into a
+     * section is precisely what turns the second case from rare into normal.
+     * MEASURED on Frank's exit: two sells six one-minute bars apart, 54px of
+     * room, 81px wanted as "SELL $167.2K" and "SELL $74.1K" — so the smaller
+     * one lost its text. Dropping the word costs 31px and keeps both.
+     *
+     * Chosen per side and applied to all of that side, because a row where
+     * some markers say SELL and others do not reads as two kinds of event.
+     * Buys and sells are laid out independently — they sit on opposite sides
+     * of the bar and cannot collide with each other.
+     */
+    const text = new Map<string, string>();
+    for (const isBuy of [true, false]) {
+      const side = all
+        .filter((g) => g.isBuy === isBuy)
+        // Biggest first: the space goes to the trades worth reading, and a
+        // smaller one inside the room an already-placed label needs stays a dot.
+        .sort((a, b) => b.usd - a.usd);
+      const long = place(side, full);
+      const short = long.size === side.length ? long : place(side, compact);
+      const better = short.size > long.size;
+      const write = better ? compact : full;
+      const kept = better ? short : long;
+      for (const g of side) if (kept.has(keyOf(g))) text.set(keyOf(g), write(g));
     }
 
     // Ascending, because the library requires markers in time order.
@@ -582,11 +960,9 @@ export function WalletReplay({
       .map((g) => ({
         time: g.time,
         position: g.isBuy ? "belowBar" : "aboveBar",
-        color: g.isBuy ? "#14F195" : "#FF754A",
+        color: g.isBuy ? "#14f195" : "#ff4757",
         shape: "circle",
-        text: labelled.has(`${g.time}:${g.isBuy}:${g.wallet ?? ""}`)
-          ? label(g)
-          : "",
+        text: text.get(keyOf(g)) ?? "",
       }));
   }, [data, alongside]);
 
@@ -607,27 +983,10 @@ export function WalletReplay({
     const bar = data.candles[at];
     if (!bar) return;
 
-    const iv = data.interval;
-    const inBar = data.trades.filter(
-      (t) =>
-        t.kind !== "transfer" &&
-        t.usd > 0 &&
-        Math.floor(t.ts / iv) * iv === bar.t,
-    );
+    const inBar = fillsInBar(data, at, alongside.length > 0);
     if (inBar.length === 0) return;
 
-    // Summed per side: a router can put a dozen fills in one bar, and twelve
-    // labels climbing the screen together says less than two do.
-    const bySide = new Map<string, { isBuy: boolean; usd: number; who?: string }>();
-    for (const t of inBar) {
-      const who = alongside.length > 0 ? (t.wallet ?? undefined) : undefined;
-      const key = `${t.isBuy}:${who ?? ""}`;
-      const at = bySide.get(key) ?? { isBuy: t.isBuy, usd: 0, who };
-      at.usd += t.usd;
-      bySide.set(key, at);
-    }
-
-    const born: Flash[] = [...bySide.values()].map((v, i) => ({
+    const born: Flash[] = inBar.map((v, i) => ({
       id: (flashId += 1),
       isBuy: v.isBuy,
       usd: v.usd,
@@ -700,11 +1059,6 @@ export function WalletReplay({
     return () => clearInterval(timer);
   }, [flashes.length]);
 
-  /** The recorder reads these; React state alone is invisible to it. */
-  useEffect(() => {
-    flashesRef.current = flashes;
-  }, [flashes]);
-
   /**
    * Sound follows the bar, not the fills list.
    *
@@ -712,21 +1066,14 @@ export function WalletReplay({
    * per fill, or a router splitting a sale across a dozen pools would fire a
    * dozen tills at once.
    */
-  const FANFARE_AT = 20_000;
   useEffect(() => {
-    if (!soundOn || !data || !playing) return;
+    // Never while exporting: that clip's sound is rendered offline onto its own
+    // timeline, and a cue firing here would only be heard by the room.
+    if (!soundOn || !data || !playing || clipping !== null) return;
     const bar = data.candles[at];
     if (!bar) return;
 
-    const iv = data.interval;
-    const sold = data.trades.some(
-      (t) =>
-        t.kind !== "transfer" &&
-        !t.isBuy &&
-        t.usd > 0 &&
-        Math.floor(t.ts / iv) * iv === bar.t,
-    );
-    if (sold) playCue("kaching");
+    if (soldInBar(data, at)) playCue("kaching");
 
     /**
      * Once per $20K gained. A bar that leaps several steps at once still
@@ -740,216 +1087,256 @@ export function WalletReplay({
       tier.current = reached;
       playCue("bandos");
     }
-  }, [at, data, playing, soundOn]);
-
-  useEffect(() => {
-    atRef.current = at;
-    if (data && at >= data.candles.length - 1) doneRef.current = true;
-  }, [at, data]);
+  }, [at, data, playing, soundOn, clipping]);
 
   /**
-   * Repaint the floating labels onto a recorded frame.
+   * Render the replay to a file.
    *
-   * They live in HTML above the canvas, so `takeScreenshot` cannot see them —
-   * the chart does not know they exist. This redraws what the page is showing
-   * AT THAT MOMENT, reading the same state the page renders from, rather than
-   * recomputing which fills belong to which bar. Getting that second guess
-   * wrong is what made the previous exporter disagree with the live view.
+   * The replay is DRIVEN here rather than watched: the exporter decides what
+   * moment each frame is, seeks the chart to it, and composes the frame around
+   * the result. That is what lets the clip come out at a flat 30fps on any
+   * machine — a slow composite makes the export take longer, not the video run
+   * badly, which is precisely what the old wall-clock recorder could not do.
    *
-   * Positions are in page pixels and the recording is in canvas pixels, so
-   * everything scales by the ratio between them.
-   */
-  const drawFlashes = useCallback(
-    (ctx: CanvasRenderingContext2D, width: number, height: number) => {
-      const live = flashesRef.current;
-      if (live.length === 0) return;
-      const css = holder.current?.clientWidth ?? width;
-      const k = width / Math.max(css, 1);
-      const now = Date.now();
-
-      /** Matches the CSS: 240ms in, hold, 240ms out. */
-      const alphaOf = (f: Flash) => {
-        if (f.phase === "enter") return 0;
-        if (f.phase === "shown") return Math.min(1, (now - f.bornAt) / 240);
-        return Math.max(0, 1 - (now - (f.outAt ?? now)) / 240);
-      };
-
-      for (const f of live) {
-        const alpha = alphaOf(f);
-        if (alpha <= 0) continue;
-        const tint = f.isBuy ? "53, 211, 153" : "255, 90, 90";
-        const glow = ctx.createRadialGradient(
-          width / 2,
-          height / 2,
-          0,
-          width / 2,
-          height / 2,
-          Math.max(width, height) * 0.6,
-        );
-        glow.addColorStop(0, `rgba(${tint}, ${0.2 * alpha})`);
-        glow.addColorStop(1, `rgba(${tint}, 0)`);
-        ctx.fillStyle = glow;
-        ctx.fillRect(0, 0, width, height);
-      }
-
-      ctx.textAlign = "center";
-      live.forEach((f) => {
-        const alpha = alphaOf(f);
-        if (alpha <= 0) return;
-        // The same drift the CSS applies as a label leaves.
-        const rise = f.phase === "out" ? (1 - alpha) * 30 : (1 - alpha) * -14;
-        const y = (34 + f.slot * 42 + 26 - rise) * k;
-
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = f.isBuy ? "#14F195" : "#FF754A";
-        ctx.font = `800 ${26 * k}px ui-monospace, "JetBrains Mono", "SF Mono", monospace`;
-        const head = `${usdCompact(f.usd)} ${f.isBuy ? "BUY" : "SELL"}`;
-        const tail = ` (${capLabel(f.cap)}${asCap ? " MC" : ""})`;
-        const headWidth = ctx.measureText(head).width;
-        ctx.font = `700 ${17 * k}px ui-monospace, "JetBrains Mono", "SF Mono", monospace`;
-        const tailWidth = ctx.measureText(tail).width;
-        const left = width / 2 - (headWidth + tailWidth) / 2;
-
-        ctx.textAlign = "left";
-        ctx.font = `800 ${26 * k}px ui-monospace, "JetBrains Mono", "SF Mono", monospace`;
-        ctx.fillText(head, left, y);
-        ctx.fillStyle = "#98a2b0";
-        ctx.font = `700 ${17 * k}px ui-monospace, "JetBrains Mono", "SF Mono", monospace`;
-        ctx.fillText(tail, left + headWidth, y);
-        ctx.globalAlpha = 1;
-      });
-      ctx.textAlign = "left";
-    },
-    [asCap],
-  );
-
-  /**
-   * Record the chart exactly as it is drawn.
-   *
-   * The replay is NOT driven by the recorder — it plays normally and each
-   * frame is copied off the chart with `takeScreenshot`, one to one, at the
-   * chart's own size. That is the whole design: an earlier version rebuilt the
-   * frame on a canvas of its own and got it wrong in ways the live view never
-   * was — markers left at whatever the viewer had scrubbed to, the colour wash
-   * missing entirely. Copying cannot drift from what it copies.
-   *
-   * The consequence is that only the chart is in the file. The flash labels
-   * float in HTML above the canvas and the chart knows nothing about them.
+   * For the duration the chart belongs to this function. Playback is stopped,
+   * the controls that could rebuild or reload it are disabled, and the holder
+   * is moved off-screen at the export's own size so the chart redraws crisply
+   * at that resolution instead of being upscaled from the page.
    */
   const exportClip = useCallback(async () => {
     const a = api.current;
-    if (!a || !data || data.candles.length < 2) return;
-    if (soundOn) await prepareSound();
+    const holderEl = holder.current;
+    if (!a || !holderEl || !data || data.candles.length < 2) return;
+    if (!encoders || encoders === "probing") return;
 
-    const first = a.chart.takeScreenshot();
-    const width = first.width;
-    const height = first.height;
-    if (!width || !height) return;
+    const bars = data.candles.length;
+    const stepMs = STEP_MS / speed;
+    const replaySeconds = (bars * stepMs) / 1_000;
+    if (replaySeconds + OUTRO_SECONDS > MAX_CLIP_SECONDS) {
+      setTooLong(Math.round(replaySeconds + OUTRO_SECONDS));
+      return;
+    }
+    setTooLong(null);
+
+    const layout = layoutFor(shape);
+    const dpr = window.devicePixelRatio || 1;
+    /** Output pixels per design pixel. Everything the chart draws scales by it. */
+    const k = layout.chart.w / DESIGN_W;
+    const cssW = layout.chart.w / dpr;
+    const cssH = layout.chart.h / dpr;
+    /** A lightweight-charts option, which are all in CSS pixels. */
+    const opt = (designPx: number) => (designPx * k) / dpr;
+
+    const perWallet = alongside.length > 0;
+    const filled: { bar: number; at: number; fills: Fill[] }[] = [];
+    const caps: number[] = [];
+    for (let bar = 0; bar < bars; bar += 1) {
+      caps.push(data.candles[bar]?.c ?? 0);
+      if (!effectsOn) continue;
+      const fills = fillsInBar(data, bar, perWallet);
+      if (fills.length > 0) filled.push({ bar, at: bar * stepMs, fills });
+    }
+
+    const replayFrames = Math.ceil((replaySeconds * FPS));
+    const outroFrames = OUTRO_SECONDS * FPS;
+    const frames = replayFrames + outroFrames;
+
+    const last = data.points[data.points.length - 1];
+    const bought = last?.boughtUsd ?? 0;
+    const totals: Totals | null = last
+      ? {
+          bought,
+          sold: last.soldUsd,
+          total: last.total,
+          // Nothing spent means no percentage exists to show — a wallet that
+          // was airdropped its tokens would otherwise divide by zero.
+          pct: bought > 0 ? (last.total / bought) * 100 : null,
+        }
+      : null;
 
     abortClip.current = false;
-    doneRef.current = false;
     setClipping(0);
-    // Start from the top, playing, and never loop — the recording has to end.
-    setAt(0);
-    atRef.current = 0;
-    setPlaying(true);
+    setPlaying(false);
 
-    // One frame for the chart to repaint at bar zero before the first capture.
-    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    /**
+     * Past a macrotask, not just a frame.
+     *
+     * `clipping` is what stands the live paint loop down, and React may not
+     * have run that effect by the next animation frame — so yielding only an
+     * rAF here leaves the live loop writing over the exporter's first seek.
+     */
+    await new Promise((r) => setTimeout(r, 0));
+
+    const restore = (() => {
+      const style = holderEl.getAttribute("style") ?? "";
+      return () => {
+        holderEl.setAttribute("style", style);
+        const live = api.current;
+        if (!live) return;
+        // Against the live handle, not the captured one: if the chart was
+        // rebuilt it was built inside a holder still at export size, and with
+        // no autoSize it kept that width.
+        live.chart.resize(holderEl.clientWidth, 340);
+        live.chart.applyOptions({
+          layout: { fontSize: 12 },
+          timeScale: {
+            barSpacing: BAR_SPACING,
+            rightOffset: Math.round(
+              (holderEl.clientWidth || 900) / BAR_SPACING / 2,
+            ),
+          },
+          // The library's own defaults, which the export overrides.
+          rightPriceScale: { scaleMargins: { top: 0.2, bottom: 0.1 } },
+        });
+        live.chart.timeScale().scrollToRealTime();
+        live.painted = -1;
+      };
+    })();
 
     try {
-      const bars = data.candles.length;
-      const result = await record({
-        width,
-        height,
-        fps: 30,
-        cancelled: () => abortClip.current,
-        done: () => doneRef.current,
-        audio: soundOn ? captureTrack() : null,
-        onProgress: () => setClipping(atRef.current / Math.max(bars - 1, 1)),
-        frame: (ctx) => {
-          /**
-           * Paint the ground before the chart, every frame.
-           *
-           * The chart is drawn on a TRANSPARENT background — the page supplies
-           * the colour behind it — so a screenshot carries no ground of its
-           * own. Drawn straight onto the previous frame, every bar stayed on
-           * screen for the rest of the recording and the whole thing smeared.
-           *
-           * An uploaded picture takes the ground's place when one is set,
-           * cover-cropped to the frame exactly as the live preview shows it.
-           */
-          if (bg) {
-            drawCover(ctx, bg.image, width, height);
-          } else {
-            ctx.fillStyle = "#05070a";
-            ctx.fillRect(0, 0, width, height);
+      if (soundOn) await prepareSound();
+      const audio = soundOn
+        ? await renderCues(
+            cueSchedule(data, stepMs),
+            replaySeconds + OUTRO_SECONDS,
+          )
+        : null;
+
+      holderEl.style.position = "fixed";
+      holderEl.style.left = "-100000px";
+      holderEl.style.top = "0";
+      holderEl.style.width = `${cssW}px`;
+      holderEl.style.height = `${cssH}px`;
+
+      /**
+       * Resize first, then apply the options.
+       *
+       * `lockVisibleTimeRangeOnResize` rewrites barSpacing by the ratio of the
+       * new width to the old one on every resize; setting ours afterwards
+       * simply overwrites that, so the option needs no special handling.
+       *
+       * `rightOffset` is a bar COUNT, so it works out to the same number at
+       * any scale — but it is only ever set at construction, so it has to be
+       * named here and again on the way back.
+       */
+      a.chart.resize(cssW, cssH);
+      a.chart.applyOptions({
+        layout: { fontSize: opt(12) },
+        timeScale: {
+          barSpacing: opt(BAR_SPACING),
+          rightOffset: Math.round(cssW / opt(BAR_SPACING) / 2),
+        },
+        rightPriceScale: { scaleMargins: layout.scaleMargins },
+      });
+
+      a.painted = -1;
+      seek(a, data, marks, mode, 0, 0);
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+
+      let cursor = -1;
+      const result = await encode({
+        shape,
+        encoders,
+        frames,
+        fps: FPS,
+        audio,
+        cancelled: () => abortClip.current || api.current !== a,
+        onProgress: (i) => {
+          // On bar boundaries only — a setState per frame would cost more than
+          // the frame does.
+          if (i % FPS === 0) setClipping(i / frames);
+        },
+        draw: (ctx, i) => {
+          if (api.current !== a) throw new Error("chart went away mid-export");
+          const clipMs = Math.min(i / FPS, replaySeconds) * 1_000;
+          const exact = clipMs / stepMs;
+          const bar = Math.min(Math.floor(exact), bars - 1);
+          seek(a, data, marks, mode, bar, Math.min(exact - bar, 1));
+
+          while (cursor + 1 < filled.length && filled[cursor + 1].at <= clipMs) {
+            cursor += 1;
           }
-          ctx.drawImage(a.chart.takeScreenshot(), 0, 0, width, height);
-          drawFlashes(ctx, width, height);
+
+          const point = data.points[Math.min(bar, data.points.length - 1)] ?? null;
+          paint(ctx, {
+            layout,
+            shot: a.chart.takeScreenshot(),
+            // TEMP: ticker hidden in the export. Restore `ticker,` to bring it back.
+            ticker: undefined,
+            label,
+            wallet,
+            asCap,
+            point,
+            trades: data.trades.filter(
+              (t) => barAt(data.candles, t.ts) <= bar,
+            ).length,
+            flashes:
+              cursor >= 0 ? flashesAtClip(filled, cursor, clipMs, caps) : [],
+            outro:
+              i < replayFrames ? 0 : (i - replayFrames + 1) / outroFrames,
+            totals,
+          });
+
+          const preview = previewRef.current;
+          if (preview) {
+            const pctx = preview.getContext("2d");
+            if (pctx) {
+              pctx.drawImage(ctx.canvas, 0, 0, preview.width, preview.height);
+            }
+          }
         },
       });
+
       if (result && !abortClip.current) {
         const who = (label ?? wallet).replace(/[^\w.-]+/g, "-").slice(0, 40);
-        save(result.blob, `trickshot-${who}.${result.ext}`);
+        const { w, h } = FORMATS[shape];
+        save(result.blob, `lean-replay-${who}-${w}x${h}.${result.ext}`);
       }
+    } catch {
+      // A chart pulled out from under the loop, or an encoder that gave up.
+      // Nothing is saved and the replay goes back to how it was.
     } finally {
+      restore();
       setClipping(null);
-      setPlaying(false);
     }
-  }, [bg, data, drawFlashes, label, soundOn, wallet]);
+  }, [
+    alongside.length,
+    asCap,
+    data,
+    effectsOn,
+    encoders,
+    label,
+    marks,
+    mode,
+    shape,
+    soundOn,
+    speed,
+    ticker,
+    wallet,
+  ]);
 
   /**
    * Paint and play, in one loop.
    *
-   * The bar being replayed is drawn FORMING rather than appearing: its close
-   * walks from the open toward the real close across the step, with the high
-   * and low revealed as it goes, exactly as a live candle behaves while trades
-   * land in it. Appending finished bars on a timer made the chart tick like a
-   * slideshow, which is the thing that read as unnatural.
-   *
    * Driven by requestAnimationFrame off the wall clock, so the motion is smooth
    * at any speed and honest about dropped frames. React state only changes on a
-   * bar boundary — a re-render per frame would cost more than it drew.
-   *
-   * Everything behind the current bar is finished history, so it is painted
-   * once per structural change (a scrub, the loop wrapping, a mode switch)
-   * rather than every frame.
+   * bar boundary — a re-render per frame would cost more than it drew, and
+   * `seek` keeps the structural work behind its own per-bar guard.
    */
   useEffect(() => {
     const a = api.current;
     if (!a || !data || data.candles.length === 0) return;
+    /**
+     * The exporter owns the chart while a clip is being made — it seeks the
+     * series itself, and two writers on one series fight. `clipping` is in the
+     * deps, so an export starting re-runs this effect: the cleanup cancels the
+     * frame already queued and the return stops another being asked for.
+     */
+    if (clipping !== null) return;
     const total = data.candles.length;
 
-    const finished = (c: (typeof data.candles)[number]) =>
-      mode === "candles"
-        ? { time: c.t, open: c.o, high: c.h, low: c.l, close: c.c }
-        : { time: c.t, value: c.c };
-
-    // Repaint the completed history only when it is not simply one step on.
-    if (a.painted !== at - 1) {
-      a.series.setData(data.candles.slice(0, at).map(finished));
-      a.chart.timeScale().scrollToRealTime();
-    }
-    a.painted = at;
-
-    const cutoff = data.candles[at]?.t ?? 0;
-    const visible = marks.filter((m) => m.time <= cutoff);
-    if (a.markers) a.markers.setMarkers(visible);
-    else if (visible.length > 0) {
-      a.markers = a.lwc.createSeriesMarkers(
-        a.series as never,
-        visible as never,
-      ) as unknown as { setMarkers(m: unknown[]): void };
-    }
-
-    const bar = data.candles[at];
-    if (!bar) return;
-    const prev = data.candles[at - 1];
-    const from = prev?.c ?? bar.o;
-
     if (!playing) {
-      a.series.update(finished(bar));
+      seek(a, data, marks, mode, at, 1);
       return;
     }
 
@@ -959,22 +1346,7 @@ export function WalletReplay({
 
     const frame = (now: number) => {
       const p = Math.min((now - started) / duration, 1);
-      // Ease slightly: a linear walk looks mechanical at low speeds.
-      const eased = p * p * (3 - 2 * p);
-      const close = mode === "candles" ? bar.o + (bar.c - bar.o) * eased : from + (bar.c - from) * eased;
-      a.series.update(
-        mode === "candles"
-          ? {
-              time: bar.t,
-              open: bar.o,
-              // The extremes arrive with the move rather than being there from
-              // the first frame, which is what a bar filling in looks like.
-              high: Math.max(bar.o, close, bar.o + (bar.h - bar.o) * eased),
-              low: Math.min(bar.o, close, bar.o + (bar.l - bar.o) * eased),
-              close,
-            }
-          : { time: bar.t, value: close },
-      );
+      seek(a, data, marks, mode, at, p);
       if (p >= 1) {
         const next = at + 1;
         if (next >= total) {
@@ -987,7 +1359,7 @@ export function WalletReplay({
            * opening frame before it stopped, which throws away the ending —
            * the part a recording is usually made for.
            */
-          if (!autoPlay || clipping !== null) {
+          if (!autoPlay) {
             setPlaying(false);
             return;
           }
@@ -1003,17 +1375,32 @@ export function WalletReplay({
     return () => cancelAnimationFrame(raf);
   }, [at, data, marks, mode, playing, speed, autoPlay, chartBuilt, clipping]);
 
-  /** Decided once: what this browser can actually record. */
-  const container = useMemo(() => bestContainer(), []);
 
   const now: ReplayPoint | undefined = data?.points[Math.min(at, (data?.points.length ?? 1) - 1)];
   const up = (now?.total ?? 0) >= 0;
   const total = data?.candles.length ?? 0;
 
+  /**
+   * Everything that could move the replay is frozen while a clip renders.
+   *
+   * Not politeness — the export holds the chart for up to a minute and a half,
+   * and several of these controls destroy it. Changing zoom or mode rebuilds
+   * the chart outright; ticking a linked wallet re-runs the load, which resets
+   * the playhead, starts playback and can flip the axis into rebuilding the
+   * chart as well. Any of them mid-clip leaves the exporter screenshotting
+   * something that no longer exists.
+   */
+  const locked = clipping !== null;
+  const clipSeconds = Math.round(
+    (total * (STEP_MS / speed)) / 1_000 + OUTRO_SECONDS,
+  );
+
   return (
     <div
       className="fixed inset-0 z-[100] flex items-start justify-center overflow-y-auto bg-black/75 p-2 sm:items-center sm:p-4"
-      onClick={onClose}
+      /* Ignored while a clip renders: closing would unmount the chart the
+         exporter is still reading frames from. */
+      onClick={locked ? undefined : onClose}
     >
       <div
         className="my-auto w-full max-w-[1040px] rounded-md border border-line-strong bg-ink-900 p-4 sm:p-6"
@@ -1021,7 +1408,22 @@ export function WalletReplay({
       >
         <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
           <div className="min-w-0">
-            <Label>Wallet replay</Label>
+            {/*
+              The ticker belongs on screen, not only in the export.
+              
+              The exported frame has always carried it, because a clip that
+              leaves the page has to say which token it is. On the page itself
+              it was left out on the grounds that the surrounding UI already
+              said — but the modal covers that UI, and once it is open the
+              chart is a wallet's PnL against bars with no name attached. Same
+              amber, same weight as the frame draws it, so a recording and the
+              thing being recorded agree.
+            */}
+            {ticker && (
+              <div className="font-mono text-[10.5px] leading-none font-bold tracking-[0.1em] text-amber">
+                {ticker}
+              </div>
+            )}
             {label && (
               <div className="mt-1.5 font-mono text-[18px] font-bold text-tx">
                 {label}
@@ -1063,19 +1465,21 @@ export function WalletReplay({
           </div>
         </div>
 
-        <div
-          className="relative w-full"
-          style={
-            bg
-              ? {
-                  backgroundImage: `url(${bg.url})`,
-                  backgroundSize: "cover",
-                  backgroundPosition: "center",
-                }
-              : undefined
-          }
-        >
+        <div className="relative w-full" style={{ minHeight: 340 }}>
           <div ref={holder} className="w-full" style={{ height: 340 }} />
+
+          {/* The chart is off-screen at export size while this renders, so its
+              usual place shows the frames actually being encoded. */}
+          {locked && (
+            <div className="absolute inset-0 flex items-center justify-center bg-ink-900">
+              <canvas
+                ref={previewRef}
+                width={FORMATS[shape].w / 4}
+                height={FORMATS[shape].h / 4}
+                className="max-h-[320px] max-w-full rounded-xs border border-line object-contain"
+              />
+            </div>
+          )}
 
           {!data && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-ink-900">
@@ -1096,19 +1500,22 @@ export function WalletReplay({
           <div className="pointer-events-none absolute inset-0 overflow-hidden">
             {/* Only the arriving fill washes the chart. Leaving ones would
                 stack their gradients and hold the screen bright. */}
-            {flashes
-              .filter((f) => f.phase !== "out")
-              .map((f) => (
+            {(() => {
+              const arriving = flashes.filter((f) => f.phase !== "out");
+              // Only a bar carrying both signs needs separating; one that does
+              // not stays centred, so the ordinary fill looks untouched.
+              const split =
+                arriving.some((f) => f.isBuy) && arriving.some((f) => !f.isBuy);
+              return arriving.map((f) => (
                 <div
                   key={f.id}
                   className={cx(
                     "replay-wash absolute inset-0",
-                    f.isBuy
-                      ? "bg-[radial-gradient(ellipse_at_center,rgba(53,211,153,0.20),transparent_70%)]"
-                      : "bg-[radial-gradient(ellipse_at_center,rgba(255,90,90,0.20),transparent_70%)]",
+                    WASH[f.isBuy ? "buy" : "sell"][split ? "split" : "center"],
                   )}
                 />
-              ))}
+              ));
+            })()}
             {flashes.map((f) => (
               <div
                 key={`t${f.id}`}
@@ -1151,7 +1558,24 @@ export function WalletReplay({
           </div>
         </div>
 
-        {data && total < 2 && (
+        {failure && (
+          <div className="py-10 text-center">
+            <p
+              className={cx(
+                "font-mono text-[11px] tracking-[0.12em] uppercase",
+                failure.queued ? "text-amber" : "text-signal",
+              )}
+            >
+              {failure.queued ? "building this replay" : "could not draw this replay"}
+            </p>
+            <p className="mx-auto mt-2 max-w-[46ch] font-mono text-[11px] normal-case text-tx3">
+              {failure.message}
+              {failure.queued && " — reopen this wallet in a minute or two."}
+            </p>
+          </div>
+        )}
+
+        {!failure && data && total < 2 && (
           <p className="py-10 text-center font-mono text-[11px] tracking-[0.12em] text-tx3 uppercase">
             not enough history yet
           </p>
@@ -1172,13 +1596,21 @@ export function WalletReplay({
               value={
                 data
                   ? data.trades.filter(
-                      (t) => t.ts <= (data.candles[at]?.t ?? 0) + data.interval,
+                      (t) => barAt(data.candles, t.ts) <= at,
                     ).length
                   : 0
               }
               plain
             />
           </div>
+        )}
+
+        {tooLong !== null && clipping === null && (
+          <p className="mt-4 font-mono text-[11px] text-amber">
+            That clip would run {tooLong}s, past the {MAX_CLIP_SECONDS}s ceiling
+            — the whole file is held in memory while it is written. Raise the
+            speed or the bar width and it will fit.
+          </p>
         )}
 
         {clipping !== null && (
@@ -1204,7 +1636,7 @@ export function WalletReplay({
           </div>
         )}
 
-        {container?.ext === "webm" && clipping === null && (
+        {encoders && encoders !== "probing" && encoders.ext === "webm" && clipping === null && (
           <p className="mt-3 font-mono text-[10.5px] text-tx3">
             This browser records WebM, which X does not accept. Chrome and
             Safari save MP4 directly.
@@ -1214,6 +1646,7 @@ export function WalletReplay({
         <div className="mt-5 flex flex-wrap items-center gap-3">
           <button
             type="button"
+            disabled={locked}
             onClick={() => {
               if (soundOn) void prepareSound();
               setPlaying((p) => !p);
@@ -1222,33 +1655,11 @@ export function WalletReplay({
           >
             {playing ? "pause" : "play"}
           </button>
-          {!related && hasGraph !== false && (
-            <button
-              type="button"
-              onClick={() => {
-                setFindingRelated(true);
-                void fetchRelated(mint, wallet)
-                  .then((r) => {
-                    // A 404 means nobody has worked this wallet out yet.
-                    if (r?.error && !r.linked) setHasGraph(false);
-                    else setRelated(r);
-                  })
-                  .finally(() => setFindingRelated(false));
-              }}
-              disabled={findingRelated}
-              className="cursor-pointer rounded-xs border border-line-strong px-2.5 py-1.5 font-mono text-[10px] tracking-[0.1em] text-tx2 uppercase hover:text-tx disabled:opacity-40"
-            >
-              {findingRelated
-                ? "looking…"
-                : canCompute
-                  ? "find linked wallets"
-                  : "show linked wallets"}
-            </button>
-          )}
           {SPEEDS.map((s) => (
             <button
               key={s}
               type="button"
+              disabled={locked}
               onClick={() => setSpeed(s)}
               className={cx(
                 "cursor-pointer rounded-xs border px-2 py-1.5 font-mono text-[10px] uppercase",
@@ -1280,8 +1691,12 @@ export function WalletReplay({
                   setZoom(z);
                   setAt(i < 0 ? Math.max((next?.candles.length ?? 1) - 1, 0) : i);
                 }}
-                disabled={!raw}
-                title={`${barLabel((raw?.interval ?? 15) * z)} bars`}
+                disabled={!raw || locked || Boolean(raw?.zoom)}
+                title={
+                  raw?.zoom
+                    ? "not available while a zoom section is shown"
+                    : `${barLabel((raw?.interval ?? 15) * z)} bars`
+                }
                 className={cx(
                   "cursor-pointer rounded-xs border px-2 py-1.5 font-mono text-[10px] tracking-[0.1em] uppercase disabled:opacity-40",
                   zoom === z
@@ -1295,6 +1710,7 @@ export function WalletReplay({
           </div>
           <button
             type="button"
+            disabled={locked}
             onClick={() => {
               const next = !soundOn;
               setSoundOn(next);
@@ -1313,6 +1729,7 @@ export function WalletReplay({
           </button>
           <button
             type="button"
+            disabled={locked}
             onClick={() => setAutoPlay(!autoPlay)}
             title="Start over at the end instead of holding on the last bar"
             className={cx(
@@ -1326,6 +1743,7 @@ export function WalletReplay({
           </button>
           <button
             type="button"
+            disabled={locked}
             onClick={() => {
               setEffectsOn(!effectsOn);
               if (effectsOn) setFlashes([]);
@@ -1340,55 +1758,54 @@ export function WalletReplay({
           >
             fx
           </button>
-          <label
-            title="Use your own picture behind the chart in exported clips"
-            className={cx(
-              "cursor-pointer rounded-xs border px-2 py-1.5 font-mono text-[10px] tracking-[0.1em] uppercase",
-              bg
-                ? "border-amber/40 bg-amber/10 text-amber"
-                : "border-line-strong text-tx3 hover:text-tx2",
-            )}
-          >
-            {bg ? "bg image ✓" : "bg image"}
-            <input
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => {
-                pickBg(e.target.files?.[0]);
-                // So picking the same file twice still fires.
-                e.target.value = "";
-              }}
-            />
-          </label>
-          {bg && (
-            <button
-              type="button"
-              onClick={clearBg}
-              title={`Stop using ${bg.name}`}
-              className="cursor-pointer rounded-xs border border-line-strong px-2 py-1.5 font-mono text-[10px] tracking-[0.1em] text-tx3 uppercase hover:text-tx2"
-            >
-              ✕
-            </button>
-          )}
+          <div className="flex gap-1">
+            {SHAPES.map((sh) => (
+              <button
+                key={sh}
+                type="button"
+                onClick={() => {
+                  setShape(sh);
+                  setTooLong(null);
+                }}
+                disabled={locked}
+                title={`${FORMATS[sh].w}x${FORMATS[sh].h}`}
+                className={cx(
+                  "cursor-pointer rounded-xs border px-2 py-1.5 font-mono text-[10px] tracking-[0.1em] uppercase disabled:cursor-default disabled:opacity-40",
+                  shape === sh
+                    ? "border-amber/40 bg-amber/10 text-amber"
+                    : "border-line-strong text-tx3 hover:text-tx2",
+                )}
+              >
+                {FORMATS[sh].label}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={() => void exportClip()}
-            disabled={!data || total < 2 || clipping !== null || !container}
+            disabled={!data || total < 2 || locked || !encoders || encoders === "probing"}
             title={
-              container
-                ? `Play it through and save the chart as ${container.ext.toUpperCase()}`
-                : "This browser cannot record video"
+              encoders === "probing"
+                ? "Checking what this browser can encode"
+                : encoders
+                  ? `Render ${FORMATS[shape].w}x${FORMATS[shape].h} and save it as ${encoders.ext.toUpperCase()}`
+                  : "This browser cannot encode video"
             }
             className="cursor-pointer rounded-xs border border-mint/40 bg-mint/10 px-2.5 py-1.5 font-mono text-[10px] tracking-[0.1em] text-mint uppercase disabled:opacity-40"
           >
-            {clipping !== null ? "recording…" : "export clip"}
+            {clipping !== null ? "rendering…" : "export clip"}
           </button>
+          {clipping === null && (
+            <span className="tnum font-mono text-[10px] text-tx3">
+              ~{clipSeconds}s
+            </span>
+          )}
           <div className="flex gap-1">
             {(["candles", "line"] as Mode[]).map((m) => (
               <button
                 key={m}
                 type="button"
+                disabled={locked}
                 onClick={() => setMode(m)}
                 className={cx(
                   "cursor-pointer rounded-xs border px-2 py-1.5 font-mono text-[10px] tracking-[0.1em] uppercase",
@@ -1403,6 +1820,7 @@ export function WalletReplay({
           </div>
           <input
             type="range"
+            disabled={locked}
             min={0}
             max={Math.max(total - 1, 0)}
             value={at}
@@ -1413,19 +1831,151 @@ export function WalletReplay({
             className="min-w-[140px] flex-1 accent-amber"
           />
           <span className="tnum font-mono text-[11px] text-tx3">
-            {total ? at + 1 : 0}/{total} · {barLabel(data?.interval ?? 15)}
+            {total ? at + 1 : 0}/{total} ·{" "}
+            {data?.zoom
+              ? `${barLabel(data.interval)} / ${barLabel(data.zoom.interval)}`
+              : barLabel(data?.interval ?? 15)}
           </span>
         </div>
 
-        {now && (related || findingRelated || hasGraph === false) && (
+        {/*
+          * Draw one stretch of the replay at a finer bar width.
+          *
+          * Shown only for a token that HAS finer bars stored — see `zoomable`
+          * — so the control appears where it can be answered from the cache
+          * and nowhere else. Dragging it never starts a build.
+          *
+          * The sliders move one fine bar per notch: the server fills the
+          * part-bars at each edge, so a section really can begin and end on
+          * the minute. Arrow keys nudge one notch, and `here` snaps an edge to
+          * the scrubber, which is the usable way to hit an exact moment on a
+          * range this long.
+          */}
+        {raw?.zoomable && span && (
+          <div className="mt-4 border-t border-line pt-3">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <span className="font-mono text-[9.5px] tracking-[0.14em] text-amber uppercase">
+                Zoom section
+              </span>
+              <span className="font-mono text-[10px] text-tx3">
+                {barLabel(span.fine)} bars inside the range, {barLabel(raw.interval)}{" "}
+                outside
+              </span>
+            </div>
+
+            <div className="mt-2.5 flex flex-col gap-1.5">
+              {(["from", "to"] as const).map((edge) => (
+                <label key={edge} className="flex items-center gap-2">
+                  <span className="w-8 font-mono text-[10px] text-tx3 uppercase">
+                    {edge}
+                  </span>
+                  <input
+                    type="range"
+                    disabled={locked}
+                    /**
+                     * The SELECTABLE range, not the current selection.
+                     *
+                     * These were `span.from`/`span.to`, which made each handle
+                     * sit exactly on its own bound — `from` was always at min
+                     * and `to` always at max — so every drag snapped straight
+                     * back and neither slider could be moved at all.
+                     */
+                    min={span.min}
+                    max={span.max}
+                    /**
+                     * A FINE bar per notch, not a coarse one.
+                     *
+                     * The section used to be widened to the nearest coarse
+                     * boundary, so anything smaller than a notch of two hours
+                     * would have been a precision the answer did not have. The
+                     * edges are filled from part-bars now, so a section can
+                     * begin and end on the minute and the slider says so.
+                     * Arrow keys move one notch, which is the accurate way to
+                     * place an edge on a range this long.
+                     */
+                    step={span.fine}
+                    value={span[edge]}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      // From the CLAMPED span rather than the stored pick:
+                      // the pick survives a change of wallet and the bounds do
+                      // not, so reading it raw can start from a range the new
+                      // wallet's chart never had. The handles may not cross —
+                      // each stops a bar short of the other.
+                      setPicked(
+                        edge === "from"
+                          ? { from: Math.min(v, span.to - span.fine), to: span.to }
+                          : { from: span.from, to: Math.max(v, span.from + span.fine) },
+                      );
+                    }}
+                    className="min-w-[140px] flex-1 accent-amber"
+                  />
+                  <span className="tnum w-[128px] shrink-0 text-right font-mono text-[10px] text-tx2">
+                    {stamp(span[edge])}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={locked}
+                    title="here"
+                    onClick={() =>
+                      setPicked(
+                        edge === "from"
+                          ? {
+                              from: Math.min(
+                                Math.max(barTime(data, at), span.min),
+                                span.to - span.fine,
+                              ),
+                              to: span.to,
+                            }
+                          : {
+                              from: span.from,
+                              to: Math.max(
+                                Math.min(barTime(data, at), span.max),
+                                span.from + span.fine,
+                              ),
+                            },
+                      )
+                    }
+                    className="shrink-0 cursor-pointer rounded-xs border border-line-strong px-1.5 py-1 font-mono text-[9px] tracking-[0.1em] text-tx3 uppercase hover:text-tx2 disabled:cursor-default disabled:opacity-40"
+                  >
+                    here
+                  </button>
+                </label>
+              ))}
+            </div>
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <span className="tnum font-mono text-[10px] text-tx3">
+                {barLabel(span.to - span.from)} ·{" "}
+                {Math.round((span.to - span.from) / span.fine).toLocaleString()}{" "}
+                fine bars
+                {tooManyBars ? ` · over the ${ZOOM_MAX_BARS.toLocaleString()} cap` : ""}
+              </span>
+              <button
+                type="button"
+                disabled={locked || tooManyBars || span.to <= span.from}
+                onClick={() => setApplied({ from: span.from, to: span.to })}
+                className="cursor-pointer rounded-xs border border-amber/40 bg-amber/10 px-3 py-1.5 font-mono text-[10px] tracking-[0.1em] text-amber uppercase hover:bg-amber/20 disabled:cursor-default disabled:opacity-40"
+              >
+                apply
+              </button>
+              <button
+                type="button"
+                disabled={locked || !applied}
+                onClick={() => {
+                  setApplied(null);
+                  setZoom(1);
+                }}
+                className="cursor-pointer rounded-xs border border-line-strong px-3 py-1.5 font-mono text-[10px] tracking-[0.1em] text-tx3 uppercase hover:text-tx2 disabled:cursor-default disabled:opacity-40"
+              >
+                clear
+              </button>
+            </div>
+          </div>
+        )}
+
+        {now && (related || hasGraph === false) && (
           <div className="mt-4 border-t border-line pt-4">
-            {findingRelated && (
-              <p className="mt-2 font-mono text-[11px] text-tx3">
-                {canCompute
-                  ? "Reading who this wallet moved tokens and SOL with, then reading each of them in full."
-                  : "Loading."}
-              </p>
-            )}
             {hasGraph === false && (
               /**
                * The honest empty state. Linked wallets are worked out one
@@ -1481,6 +2031,7 @@ export function WalletReplay({
                     >
                       <input
                         type="checkbox"
+                        disabled={locked}
                         checked={on}
                         onChange={() =>
                           setFolded((held) => {
