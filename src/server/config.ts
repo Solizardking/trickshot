@@ -1,98 +1,15 @@
 /**
- * Everything this app needs from the environment.
+ * Everything this app needs from the environment, which is one key.
  *
- * JSON-RPC reads Solana Tracker (`api_key` on a `*.solanatracker.io` host).
- * Wallet-identity REST still uses a Helius key when present — that call is
- * not JSON-RPC. Values are read lazily so importing this from a route that
- * never calls it cannot break the build.
+ * The replay reads the chain and nothing else — no stream, no database, no
+ * notifications — so the whole configuration is the Helius endpoint it reads
+ * from. The key is read lazily rather than at module load so that importing
+ * this from a route that never calls it cannot break the build.
  */
-function env(name: string): string {
-  return (process.env[name] ?? "").trim();
-}
-
 function required(name: string): string {
-  const value = env(name);
+  const value = process.env[name];
   if (!value) throw new Error(`Missing required env var ${name}`);
   return value;
-}
-
-function trackerRpcKey(): string {
-  return (
-    env("SOLANA_TRACKER_ACCESS_KEY") ||
-    env("SOLANA_TRACKER_API_KEY") ||
-    env("SOLANATRACKER_API_KEY") ||
-    env("TRACKER_API_KEY")
-  );
-}
-
-function isTrackerRpcUrl(raw: string): boolean {
-  try {
-    const host = new URL(raw).hostname.toLowerCase();
-    return host === "solanatracker.io" || host.endsWith(".solanatracker.io");
-  } catch {
-    return false;
-  }
-}
-
-function isSecureTrackerHost(host: string): boolean {
-  return /\.secure\.rpc\.solanatracker\.io$/i.test(host);
-}
-
-/**
- * Shared Tracker RPC authenticates with `api_key`. Dedicated Secure RPC
- * hosts reject that query param (HTTP 400) and authenticate by subdomain,
- * so never attach `api_key` there. Never leave Helius `api-key` on either.
- */
-function withTrackerAuth(raw: string, key: string): string {
-  const url = new URL(raw);
-  if (isSecureTrackerHost(url.hostname)) {
-    url.searchParams.delete("api-key");
-    url.searchParams.delete("api_key");
-    return url.toString();
-  }
-  const existing =
-    url.searchParams.get("api_key") || url.searchParams.get("api-key") || key;
-  url.searchParams.delete("api-key");
-  if (existing) url.searchParams.set("api_key", existing);
-  return url.toString();
-}
-
-/**
- * The JSON-RPC endpoint this app posts to.
- *
- * Prefer a dedicated `*.secure.rpc.solanatracker.io` host (`SECURE_RPC_URL`),
- * then an explicit `SOLANA_TRACKER_RPC_URL`, then the shared Tracker host
- * built from a Tracker API key. Tracker credentials are enough; a Helius
- * key is not required. Helius is only a fallback when no Tracker env is set.
- */
-export function resolveRpcUrl(): string {
-  const key = trackerRpcKey();
-  const dedicated = env("SECURE_RPC_URL");
-  const explicit = env("SOLANA_TRACKER_RPC_URL");
-
-  if (dedicated && isTrackerRpcUrl(dedicated)) {
-    return withTrackerAuth(dedicated, key);
-  }
-  if (explicit && isTrackerRpcUrl(explicit)) {
-    return withTrackerAuth(explicit, key);
-  }
-  if (key) {
-    return withTrackerAuth("https://rpc-mainnet.solanatracker.io/", key);
-  }
-
-  const heliusUrl = env("HELIUS_RPC_URL");
-  const heliusKey = env("HELIUS_API_KEY");
-  if (heliusUrl || heliusKey) {
-    const url = new URL(heliusUrl || "https://mainnet.helius-rpc.com");
-    if (heliusKey && !url.searchParams.has("api-key")) {
-      url.searchParams.set("api-key", heliusKey);
-    }
-    return url.toString();
-  }
-
-  throw new Error(
-    "Missing Solana Tracker RPC credentials. Set SOLANA_TRACKER_RPC_URL, SECURE_RPC_URL, or SOLANA_TRACKER_API_KEY / SOLANA_TRACKER_ACCESS_KEY.",
-  );
 }
 
 /**
@@ -109,15 +26,49 @@ export function readOnly(): boolean {
 }
 
 export const config = {
-  /** The raw Helius key, for the wallet-identity REST endpoint only. */
+  /** The raw key, for the REST endpoints that are not JSON-RPC. */
   get apiKey(): string {
     return required("HELIUS_API_KEY");
   },
   get rpcUrl(): string {
-    return resolveRpcUrl();
+    const base = process.env.HELIUS_RPC_URL ?? "https://mainnet.helius-rpc.com";
+    return `${base}/?api-key=${required("HELIUS_API_KEY")}`;
   },
   commitment: (process.env.COMMITMENT ?? "confirmed") as
     | "processed"
     | "confirmed"
     | "finalized",
 };
+
+/**
+ * Whether this request carries the owner's token.
+ *
+ * Every guard in this app used to be spelled `!readOnly()`, which works only
+ * while the flag is on. The destination is a deployment that BUILDS — flag
+ * off, writable key — and at that moment each of those guards silently flips
+ * from denying to allowing: `?update=1` would re-read every ranked wallet for
+ * anyone who typed it, and `/api/related` would compute a graph on request.
+ *
+ * Permission therefore comes from something being present, not from a flag
+ * being absent. Absent or empty `TRICKSHOT_OWNER_TOKEN` means NOBODY is the
+ * owner over HTTP — which is the state of every current deployment and every
+ * checkout, so the safe answer is also the default. The indexer passes its
+ * capabilities in-process and never calls this, so it keeps working with no
+ * token configured at all.
+ */
+export function owner(request: Request): boolean {
+  const expected = process.env.TRICKSHOT_OWNER_TOKEN;
+  if (!expected) return false;
+
+  const header = request.headers.get("authorization") ?? "";
+  const offered = header.startsWith("Bearer ") ? header.slice(7) : "";
+  if (offered.length !== expected.length) return false;
+
+  // Constant time over equal-length strings, so a wrong token cannot be
+  // narrowed down by how long the comparison took.
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= expected.charCodeAt(i) ^ offered.charCodeAt(i);
+  }
+  return diff === 0;
+}

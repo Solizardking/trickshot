@@ -1,46 +1,36 @@
 @import "tailwindcss";
 
-/* The Solana dark palette, carried over from the official brand spec
-   (#14F195 / #9945FF, lightness-scaled for dark UI). Only the tokens these
-   components actually use are kept. */
+/* The palette the replay was designed against, carried over intact so a
+   screen recording made here looks like one made anywhere else. Only the
+   tokens these components actually use are kept. */
 @theme {
   /* base */
-  --color-ink-900: #05070a;
-  --color-ink-800: #0b0e13;
-  --color-ink-700: #141a21;
-  --color-line: #222a33; /* decorative hairline */
-  --color-line-strong: #2e3742; /* control boundaries */
+  --color-ink-900: #050507;
+  --color-ink-800: #090909;
+  --color-ink-700: #12151b;
+  --color-line: #252831; /* decorative hairline */
+  --color-line-strong: #454853; /* control boundaries */
 
   /* text — tx3 is #7A8494, NOT #667080 (fails at 3.93:1) */
-  --color-tx: #e8ecf2;
-  --color-tx2: #98a2b0;
-  --color-tx3: #7a8494;
+  --color-tx: #f5f7fa;
+  --color-tx2: #a1a6b3;
+  --color-tx3: #8a90a0;
 
-  /* accent + status — official Solana brand colors */
-  --color-amber: #9945ff; /* Solana Purple — primary accent / CTAs */
-  --color-mint: #14f195; /* Solana Green — up / positive PnL */
-  --color-signal: #ff754a; /* Solana Orange — down / negative PnL */
+  /* accent + status */
+  --color-amber: #c9a6ff; /* lean.trading: violet accent in the amber slot */
+  --color-mint: #14f195;
+  --color-signal: #ff4757;
 
   --radius-sm: 4px;
   --radius-md: 8px;
 
   --font-sans: ui-sans-serif, system-ui, sans-serif;
   --font-mono: ui-monospace, "JetBrains Mono", "SF Mono", monospace;
-  --font-display: ui-sans-serif, system-ui, sans-serif;
+  --font-display: var(--font-grotesk), ui-sans-serif, system-ui, sans-serif;
 }
 
 :root {
   color-scheme: dark;
-  /* Solana dark gradient, kept very quiet behind the page */
-  --solana-gradient-dark: linear-gradient(
-    135deg,
-    #3d0088 8%,
-    #300881 30%,
-    #184065 50%,
-    #184e59 60%,
-    #0d6250 72%,
-    #017343 97%
-  );
 }
 
 html {
@@ -48,23 +38,14 @@ html {
 }
 
 body {
-  background: var(--color-ink-900);
+  background:
+    radial-gradient(70% 45% at 85% -10%, rgba(153, 69, 255, 0.16), rgba(5, 5, 7, 0) 70%),
+    radial-gradient(50% 35% at 0% 110%, rgba(20, 241, 149, 0.07), rgba(5, 5, 7, 0) 70%),
+    var(--color-ink-900);
+  background-attachment: fixed;
   color: var(--color-tx);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
-}
-
-/* A whisper of the Solana gradient behind everything — dark enough to keep
-   chart and text contrast untouched, present enough that the app reads as
-   on-brand in a screen recording. */
-body::before {
-  content: "";
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  background: var(--solana-gradient-dark);
-  opacity: 0.14;
-  pointer-events: none;
 }
 
 /* Replay effects.
@@ -103,4 +84,21 @@ body::before {
     transition: opacity 240ms ease-out;
     transform: translate(-50%, 0) !important;
   }
+}
+
+/* lean.trading double cup */
+.dc-float { animation: dc-float 5s ease-in-out infinite; }
+.dc-slosh { animation: dc-slosh 3.2s ease-in-out infinite; }
+.dc-ice, .dc-bob { animation: dc-bob 3.4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+.dc-pop { animation: dc-pop 2.4s ease-in infinite; transform-box: fill-box; }
+.dc-drip { animation: dc-drip 4.2s ease-in-out infinite; transform-box: fill-box; transform-origin: top; }
+.dc-shimmer { animation: dc-shimmer 2.8s ease-in-out infinite; }
+@keyframes dc-float { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-10px); } }
+@keyframes dc-slosh { 0%,100% { transform: translateX(-40px); } 50% { transform: translateX(0); } }
+@keyframes dc-bob { 0%,100% { transform: translateY(0) rotate(-6deg); } 50% { transform: translateY(-4px) rotate(5deg); } }
+@keyframes dc-pop { 0% { transform: translateY(6px); opacity: 0; } 30% { opacity: .9; } 100% { transform: translateY(-12px); opacity: 0; } }
+@keyframes dc-drip { 0%,20% { transform: scaleY(.12); } 70%,100% { transform: scaleY(1); } }
+@keyframes dc-shimmer { 0%,100% { opacity: .12; } 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) {
+  .dc-float, .dc-slosh, .dc-ice, .dc-bob, .dc-pop, .dc-drip, .dc-shimmer { animation: none; }
 }
